@@ -1,0 +1,56 @@
+# Android app: the protocol tests and a debug build on every push and pull request; on a tag v<version> the signed
+# release APK with its SHA-256 on the release page, the notes from this version's paragraph of CHANGELOG.md.
+name: Android
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Protocol tests (meter121kit, JVM)
+        run: ./gradlew --no-daemon :meter121kit:test
+      - name: Debug build
+        if: github.ref_type != 'tag'
+        run: ./gradlew --no-daemon :app:assembleDebug
+      - name: Signed release build
+        if: github.ref_type == 'tag'
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_FILE"
+          ./gradlew --no-daemon :app:assembleRelease
+          rm -f "$ANDROID_KEYSTORE_FILE"
+          v="${GITHUB_REF_NAME#v}"
+          cp app/build/outputs/apk/release/app-release.apk "121GW-Companion-$v.apk"
+          sha256sum "121GW-Companion-$v.apk" > "121GW-Companion-$v.apk.sha256"
+          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify --print-certs "121GW-Companion-$v.apk" | grep -i "SHA-256"
+      - name: Release page
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v h="New in $v:" 'index($0, h) == 1 {p = 1} p && /^$/ {exit} p' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md" || { echo "CHANGELOG.md has no paragraph 'New in $v:'"; exit 1; }
+          printf '\nInstall: see [INSTALL.md](https://github.com/%s/blob/main/INSTALL.md).\n' "$GITHUB_REPOSITORY" >> "$RUNNER_TEMP/notes.md"
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "121GW Companion for Android $v" --notes-file "$RUNNER_TEMP/notes.md"
+          gh release upload "$GITHUB_REF_NAME" 121GW-Companion-*.apk* --clobber

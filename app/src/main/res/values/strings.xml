@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">121GW Companion</string>
+    <string name="notification_channel">Meter connection</string>
+    <string name="notification_channel_description">Shown while the app is connected to the meter or records, so Android keeps it running.</string>
+</resources>

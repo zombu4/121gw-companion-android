@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- the app icon: a yellow seven-segment "8" on matte black (the meter's display), drawn as vectors -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#FFCC00" android:pathData="M38,30 L42,26 L66,26 L70,30 L66,34 L42,34 Z" />
+    <path android:fillColor="#FFCC00" android:pathData="M72,32 L76,36 L76,50 L72,54 L68,50 L68,36 Z" />
+    <path android:fillColor="#FFCC00" android:pathData="M72,56 L76,60 L76,74 L72,78 L68,74 L68,60 Z" />
+    <path android:fillColor="#FFCC00" android:pathData="M38,78 L42,74 L66,74 L70,78 L66,82 L42,82 Z" />
+    <path android:fillColor="#FFCC00" android:pathData="M36,56 L40,60 L40,74 L36,78 L32,74 L32,60 Z" />
+    <path android:fillColor="#FFCC00" android:pathData="M36,32 L40,36 L40,50 L36,54 L32,50 L32,36 Z" />
+    <path android:fillColor="#FFCC00" android:pathData="M38,54 L42,50 L66,50 L70,54 L66,58 L42,58 Z" />
+</vector>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- recordings (files/121GW), the diagnosis reports (cache/reports) and the card downloads may be shared -->
+<paths>
+    <files-path name="recordings" path="121GW/" />
+    <cache-path name="reports" path="reports/" />
+    <external-files-path name="card" path="121GW/card/" />
+</paths>
