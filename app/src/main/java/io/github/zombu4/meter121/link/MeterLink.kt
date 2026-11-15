@@ -9,6 +9,11 @@
 // States: idle, scanning, connecting, connected, lost (the meter went away, e.g. auto power-off; the link searches again
 // by itself while `want` is set).  The meter accepts one connection at a time: no other Bluetooth app may hold it.
 //
+// Writes follow the characteristic's properties (WRITE: with response as the iPhone code does; only WRITE_NO_RESPONSE:
+// without response, paced), are cut to the ATT payload (MTU - 3, 20 bytes while the MTU is unknown), and the connection
+// attempt is repeated after the status codes Android gives for a first attempt that went wrong (133, 8, 62).  Every GATT
+// call and callback goes into GattLog, which the diagnosis report prints (section "[bluetooth diagnosis]").
+//
 // Differences from the iPhone code, all forced by the platform: the meter is identified by its Bluetooth address (iOS
 // hides it behind a per-phone UUID); the ATT MTU is requested (247) and read from the callback (iOS negotiates by
 // itself and reports it through maximumWriteValueLength); the notification is switched on by writing the CCCD descriptor;
@@ -36,6 +41,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -158,6 +164,19 @@ class MeterLink(private val context: Context) {
     private var gattConnected = false                   // onConnectionStateChange reported CONNECTED for this gatt
     private var dataChar: BluetoothGattCharacteristic? = null
     private var mtuWait: Job? = null
+    private var mtuDelay: Job? = null                   // the pause between STATE_CONNECTED and the MTU request
+    private var reconnect: Job? = null                  // the 1 s pause before the next connection try after status 133 / 8 / 62
+    private var meterDevice: BluetoothDevice? = null    // the meter of the current attempt (retries connect to the same device)
+    private var meterRssi: Int? = null
+    private var connectTries = 0                        // retries made after status 133 / 8 / 62 in this attempt
+    private var connectedAt = 0L                        // SystemClock.elapsedRealtime() when the link became CONNECTED
+    private var linkWrites = 0                          // writes confirmed on this connection
+    private var staleWrites = 0                         // timed-out writes whose confirmation may still arrive (the link was kept)
+    private var staleTimer: Job? = null
+    private var cccdValue = ByteArray(0)                // the value of the last descriptor write (the callback does not carry it)
+
+    /** What the diagnosis report shows about the Bluetooth connection (see GattLog). */
+    val gattLog = GattLog()
     private var pendingMtu: Int? = null                 // MTU of the connection being set up: null until the stack reports one
     private var pendingMtuSource = ""
     private var lastScanStart: Instant? = null          // Android refuses more than 5 scan starts in 30 s: cycles stay >= MIN_SCAN_CYCLE
@@ -168,9 +187,13 @@ class MeterLink(private val context: Context) {
     private var misses = 0
     private var browseWanted = false
 
-    // one write with response at a time; each bounded by WRITE_WAIT
-    private class PendingWrite(val data: ByteArray, val started: Instant, val done: CompletableDeferred<Unit>)
-    private val writeQueue = ArrayDeque<Pair<ByteArray, CompletableDeferred<Unit>>>()
+    // one write at a time; each bounded by WRITE_WAIT.  A packet is cut into writes of at most the ATT payload: `offset` is
+    // how much of it was handed to the stack, `final` marks the write that carries its last byte.
+    private class QueuedWrite(val data: ByteArray, var offset: Int, val done: CompletableDeferred<Unit>)
+    private class PendingWrite(
+        val data: ByteArray, val started: Instant, val done: CompletableDeferred<Unit>, val final: Boolean, val paced: Boolean,
+    )
+    private val writeQueue = ArrayDeque<QueuedWrite>()
     private var inFlight: PendingWrite? = null
     private var writeTimer: Job? = null
 
@@ -195,6 +218,8 @@ class MeterLink(private val context: Context) {
     fun connect(id: String? = null) {
         address = id
         want = true
+        connectTries = 0
+        gattLog.clear()                                      // the user starts a new search: the previous connection's events go
         endConnection()
         start()
     }
@@ -211,16 +236,20 @@ class MeterLink(private val context: Context) {
     suspend fun send(bytes: ByteArray) = withContext(Dispatchers.Main.immediate) {
         if (state != LinkState.CONNECTED || gatt == null || dataChar == null) throw LinkError.NotConnected
         val done = CompletableDeferred<Unit>()
-        writeQueue.addLast(bytes.copyOf() to done)
+        writeQueue.addLast(QueuedWrite(bytes.copyOf(), 0, done))
         pumpWrites()
         done.await()
     }
 
     fun damaged(): List<Pair<Int, ByteArray>> = reassembler.damaged()
 
+    /** The lines of the report's section "[bluetooth diagnosis]": the phone, its adapter, the permissions, the meter and the GATT event log. */
+    fun diagnosisLines(): List<String> = GattLog.phoneLines(context, adapter, meterDevice, meterRssi) + gattLog.lines()
+
     /** Search without connecting (the meter chooser): fills `found` for SCAN_SECONDS; started when Bluetooth is on. */
     fun browse() {
         if (state != LinkState.IDLE) return
+        gattLog.clear()
         found = emptyList()
         browsing = true
         if (!bluetoothReady()) {
@@ -355,6 +384,10 @@ class MeterLink(private val context: Context) {
     /** Ends the GATT connection politely (disconnect, then close when Android reports it) and forgets it. */
     private fun closeGatt() {
         mtuWait?.cancel()
+        mtuDelay?.cancel()
+        reconnect?.cancel()
+        staleTimer?.cancel()
+        staleWrites = 0
         val g = gatt
         val subscribed = gattConnected
         gatt = null
@@ -368,15 +401,8 @@ class MeterLink(private val context: Context) {
                     val c = dataCharOf(g)
                     val d = c?.getDescriptor(CCCD)
                     if (c != null && d != null) {
-                        g.setCharacteristicNotification(c, false)
-                        cccdOff = if (Build.VERSION.SDK_INT >= 33) {
-                            g.writeDescriptor(d, BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE) == BluetoothGatt.GATT_SUCCESS
-                        } else {
-                            @Suppress("DEPRECATION") run {
-                                d.value = BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
-                                g.writeDescriptor(d)
-                            }
-                        }
+                        gattLog.add("setCharacteristicNotification(false) returned ${g.setCharacteristicNotification(c, false)}")
+                        cccdOff = writeCccd(g, d, BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
                     }
                 } catch (_: Exception) {
                     // the stack is already gone
@@ -384,10 +410,44 @@ class MeterLink(private val context: Context) {
             }
             // the descriptor write goes out first; the disconnect follows once it had time to be sent
             main.postDelayed({
-                try { g.disconnect() } catch (_: Exception) { }
-                main.postDelayed({ try { g.close() } catch (_: Exception) { } }, CLOSE_DELAY_MS)
+                gattDisconnect(g, "the link let go of the connection")
+                main.postDelayed({ gattClose(g, "after the disconnect") }, CLOSE_DELAY_MS)
             }, if (cccdOff) CCCD_OFF_DELAY_MS else 0L)
         }
+    }
+
+    /** gatt.disconnect() with a log line saying why; the stack answers with onConnectionStateChange. */
+    private fun gattDisconnect(g: BluetoothGatt, why: String) {
+        gattLog.add("disconnect() called: $why")
+        try { g.disconnect() } catch (_: Exception) { }
+    }
+
+    /** gatt.close() with a log line saying why; it frees the client interface the stack holds for this connection. */
+    private fun gattClose(g: BluetoothGatt, why: String) {
+        gattLog.add("close() called: $why")
+        try { g.close() } catch (_: Exception) { }
+    }
+
+    /**
+     * Writes a value to a descriptor (the CCCD) and logs the call and the stack's return code; true when the stack took it.
+     * The value is kept because the descriptor callback does not carry it (API 33 and newer).
+     */
+    private fun writeCccd(g: BluetoothGatt, d: BluetoothGattDescriptor, value: ByteArray): Boolean {
+        cccdValue = value
+        val ok: Boolean
+        if (Build.VERSION.SDK_INT >= 33) {
+            val code = g.writeDescriptor(d, value)
+            gattLog.add("writeDescriptor(CCCD, ${GattLog.hex(value)}) returned ${GattLog.returnName(code)}")
+            ok = code == BluetoothGatt.GATT_SUCCESS
+        } else {
+            @Suppress("DEPRECATION") val sent = run {
+                d.value = value
+                g.writeDescriptor(d)
+            }
+            ok = sent
+            gattLog.add("writeDescriptor(CCCD, ${GattLog.hex(value)}) returned $ok")
+        }
+        return ok
     }
 
     private fun dataCharOf(g: BluetoothGatt): BluetoothGattCharacteristic? = g.getService(SERVICE)?.getCharacteristic(CHARACTERISTIC)
@@ -413,9 +473,31 @@ class MeterLink(private val context: Context) {
         misses = 0
         stats.rssi.add(RssiRecord(stats.connections + 1, r.rssi))
         deviceName = name
+        meterDevice = dev
+        meterRssi = r.rssi
+        connectTries = 0
+        gattLog.begin()
+        gattLog.add("meter found by the search: signal ${r.rssi} dBm")
         set(LinkState.CONNECTING, name)
+        openGatt(dev, "first try")
+    }
+
+    /**
+     * Starts a GATT connection to the meter (no autoConnect: the meter is in range, it was just seen).  A null from the
+     * stack (it happens when the Bluetooth service is not ready) ends the attempt like a connection that failed.
+     */
+    private fun openGatt(dev: BluetoothDevice, why: String) {
         gattConnected = false
-        gatt = dev.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        gattLog.add("connectGatt called: $why, transport LE, autoConnect false")
+        val g = dev.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        gatt = g
+        if (g == null) {
+            gattLog.add("connectGatt returned null")
+            set(if (lostOnce) LinkState.LOST else LinkState.SCANNING, "connecting failed: the Bluetooth stack gave no connection")
+            schedule { start() }
+        } else {
+            gattLog.add("connectGatt returned a connection object")
+        }
     }
 
     // MARK: GATT callbacks (binder threads: each posts to the main thread)
@@ -441,6 +523,14 @@ class MeterLink(private val context: Context) {
             main.post { characteristicWritten(g, status) }
         }
 
+        override fun onPhyRead(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            main.post { gattLog.add("onPhyRead: tx ${phyName(txPhy)}, rx ${phyName(rxPhy)}, status ${GattLog.statusName(status)}") }
+        }
+
+        override fun onPhyUpdate(g: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            main.post { gattLog.add("onPhyUpdate: tx ${phyName(txPhy)}, rx ${phyName(rxPhy)}, status ${GattLog.statusName(status)}") }
+        }
+
         // API 33 and newer deliver the value here; older ones through the deprecated overload below
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
             val t = Instant.now()
@@ -456,40 +546,59 @@ class MeterLink(private val context: Context) {
         }
     }
 
+    private fun phyName(phy: Int): String = when (phy) {
+        BluetoothDevice.PHY_LE_1M -> "1M"
+        BluetoothDevice.PHY_LE_2M -> "2M"
+        BluetoothDevice.PHY_LE_CODED -> "coded"
+        else -> "phy $phy"
+    }
+
     private fun connectionState(g: BluetoothGatt, status: Int, newState: Int) {
+        gattLog.add("onConnectionStateChange: status ${GattLog.statusName(status)}, ${GattLog.stateName(newState)}" +
+            if (g !== gatt) " (a connection this app had let go of)" else "")
         if (g !== gatt) {
             // a connection this link already let go of: close it when Android reports it gone
-            if (newState == BluetoothProfile.STATE_DISCONNECTED) try { g.close() } catch (_: Exception) { }
+            if (newState == BluetoothProfile.STATE_DISCONNECTED) gattClose(g, "a connection this app had let go of is reported gone")
             return
         }
         if (newState == BluetoothProfile.STATE_CONNECTED) {
             gattConnected = true
             pendingMtu = null
             pendingMtuSource = ""
-            // the BGM220S answers 247, the old BLE112 module reports 23; an answer that never comes leaves the MTU unknown
-            if (g.requestMtu(MTU_REQUEST)) {
-                mtuWait = after(MTU_WAIT) {
-                    pendingMtuSource = "unknown: the stack gave no MTU within ${MTU_WAIT.toInt()} s"
-                    discoverServices(g)
-                }
-            } else {
-                pendingMtuSource = "unknown: the stack refused the MTU request"
-                discoverServices(g)
-            }
+            // some phones drop the first request when it follows the connection at once: wait MTU_DELAY, then ask
+            mtuDelay?.cancel()
+            mtuDelay = after(MTU_DELAY) { requestMtuStep(g) }
             return
         }
         if (newState != BluetoothProfile.STATE_DISCONNECTED) return
         val wasConnected = state == LinkState.CONNECTED
         val everConnected = gattConnected
         mtuWait?.cancel()
+        mtuDelay?.cancel()
+        staleTimer?.cancel()
+        staleWrites = 0
         gatt = null
         dataChar = null
         gattConnected = false
-        main.postDelayed({ try { g.close() } catch (_: Exception) { } }, 0)
         failWrites(LinkError.Cancelled)
+        val dev = meterDevice
+        if (want && dev != null && state == LinkState.CONNECTING && status in RETRY_STATUSES && connectTries < CONNECT_RETRIES) {
+            // 133 (GATT_ERROR), 8 (timeout) and 62 (failed to establish) on the first attempt are a known Android habit: the
+            // attempt is closed (the stack keeps no half-open client), left alone for RECONNECT_PAUSE and made again
+            connectTries += 1
+            gattClose(g, "status ${GattLog.statusName(status)} while connecting; try ${connectTries + 1} of ${CONNECT_RETRIES + 1} follows")
+            set(LinkState.CONNECTING, "${deviceName ?: "121GW"}: connecting again (try ${connectTries + 1} of ${CONNECT_RETRIES + 1}, Bluetooth status $status)")
+            reconnect?.cancel()
+            reconnect = after(RECONNECT_PAUSE) {
+                if (want && gatt == null && state == LinkState.CONNECTING) openGatt(dev, "try ${connectTries + 1} of ${CONNECT_RETRIES + 1} after status $status")
+            }
+            return
+        }
+        main.post { gattClose(g, "the connection is gone") }
         if (!everConnected && state == LinkState.CONNECTING) {
-            // never connected (didFailToConnect)
-            set(if (lostOnce) LinkState.LOST else LinkState.SCANNING, "connecting failed: Bluetooth status $status")
+            // never connected (didFailToConnect), after all the tries
+            set(if (lostOnce) LinkState.LOST else LinkState.SCANNING,
+                "connecting failed: Bluetooth status ${GattLog.statusName(status)}" + if (connectTries > 0) " (after ${connectTries + 1} tries)" else "")
             schedule { start() }
             return
         }
@@ -506,7 +615,36 @@ class MeterLink(private val context: Context) {
         }
     }
 
+    /**
+     * The step MTU_DELAY after STATE_CONNECTED: the MTU request, then the request for the short connection interval
+     * (CONNECTION_PRIORITY_HIGH), and a read of the PHY for the diagnosis.
+     */
+    private fun requestMtuStep(g: BluetoothGatt) {
+        if (g !== gatt) return
+        // the BGM220S answers 247, the old BLE112 module reports 23; an answer that never comes leaves the MTU unknown
+        val asked = g.requestMtu(MTU_REQUEST)
+        gattLog.add("requestMtu($MTU_REQUEST) returned $asked")
+        gattLog.add("requestConnectionPriority(HIGH) returned ${g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)}")
+        try {
+            g.readPhy()
+            gattLog.add("readPhy() called")
+        } catch (e: Exception) {
+            gattLog.add("readPhy() failed: ${e.javaClass.simpleName}")
+        }
+        if (asked) {
+            mtuWait = after(MTU_WAIT) {
+                pendingMtuSource = "unknown: the stack gave no MTU within ${MTU_WAIT.toInt()} s"
+                gattLog.add("no onMtuChanged within ${MTU_WAIT.toInt()} s")
+                discoverServices(g)
+            }
+        } else {
+            pendingMtuSource = "unknown: the stack refused the MTU request"
+            discoverServices(g)
+        }
+    }
+
     private fun mtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+        gattLog.add("onMtuChanged: mtu $mtu, status ${GattLog.statusName(status)}")
         if (g !== gatt) return
         mtuWait?.cancel()
         val ok = status == BluetoothGatt.GATT_SUCCESS
@@ -533,42 +671,56 @@ class MeterLink(private val context: Context) {
     private fun discoverServices(g: BluetoothGatt) {
         if (g !== gatt || discovering === g) return
         discovering = g
-        g.discoverServices()
+        gattLog.add("discoverServices() returned ${g.discoverServices()}")
     }
 
     private fun servicesDiscovered(g: BluetoothGatt, status: Int) {
+        gattLog.add("onServicesDiscovered: status ${GattLog.statusName(status)}, ${g.services.size} services (table below)")
+        gattLog.serviceTable = GattLog.describeServices(g.services)
         if (g !== gatt) return
         val c = if (status == BluetoothGatt.GATT_SUCCESS) dataCharOf(g) else null
         if (c == null) {
-            g.disconnect()                                   // no meter service: let go (the disconnect callback follows)
+            gattLog.add("the meter's service or characteristic is not in the table")
+            gattDisconnect(g, "no meter service")           // no meter service: let go (the disconnect callback follows)
             return
         }
         dataChar = c
+        val props = c.properties
+        // the notification is switched on with the CCCD value the characteristic supports: notify first, else indicate
+        val value = when {
+            props and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0 -> BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            props and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0 -> BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            else -> null
+        }
         val d = c.getDescriptor(CCCD)
-        if (!g.setCharacteristicNotification(c, true) || d == null) {
-            set(LinkState.SCANNING, "subscribing failed: the meter's characteristic has no notifications")
-            g.disconnect()
+        if (value == null) {
+            subscribeFailed(g, "the meter's characteristic has neither notify nor indicate (properties ${GattLog.propertyNames(props)})")
             return
         }
-        val ok = if (Build.VERSION.SDK_INT >= 33) {
-            g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothGatt.GATT_SUCCESS
-        } else {
-            @Suppress("DEPRECATION") run {
-                d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                g.writeDescriptor(d)
-            }
+        if (d == null) {
+            subscribeFailed(g, "the meter's characteristic has no client configuration descriptor (2902)")
+            return
         }
-        if (!ok) {
-            set(LinkState.SCANNING, "subscribing failed: the descriptor could not be written")
-            g.disconnect()
+        val notifying = g.setCharacteristicNotification(c, true)
+        gattLog.add("setCharacteristicNotification(true) returned $notifying")
+        if (!notifying) {
+            subscribeFailed(g, "the Bluetooth stack refused to register for notifications")
+            return
         }
+        if (!writeCccd(g, d, value)) subscribeFailed(g, "the descriptor could not be written")
+    }
+
+    private fun subscribeFailed(g: BluetoothGatt, why: String) {
+        gattLog.add("subscribing failed: $why")
+        set(LinkState.SCANNING, "subscribing failed: $why")
+        gattDisconnect(g, "subscribing failed")
     }
 
     private fun descriptorWritten(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+        gattLog.add("onDescriptorWrite: ${d.uuid}, status ${GattLog.statusName(status)}, value written ${GattLog.hex(cccdValue)}")
         if (g !== gatt || d.uuid != CCCD || state != LinkState.CONNECTING) return
         if (status != BluetoothGatt.GATT_SUCCESS) {
-            set(LinkState.SCANNING, "subscribing failed: status $status")
-            g.disconnect()
+            subscribeFailed(g, "status $status")
             return
         }
         reassembler = Reassembler()
@@ -581,16 +733,35 @@ class MeterLink(private val context: Context) {
         stats.mtu = pendingMtu
         stats.mtuSource = pendingMtuSource
         stats.connections += 1
+        connectTries = 0
+        connectedAt = SystemClock.elapsedRealtime()
+        linkWrites = 0
+        gattLog.add("link up: subscription confirmed, MTU ${stats.mtu ?: "unknown"}")
         set(LinkState.CONNECTED, deviceName ?: "121GW")
     }
 
     private fun notified(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, t: Instant) {
         if (g !== gatt || c.uuid != CHARACTERISTIC || value.isEmpty()) return
+        gattLog.notification(value)
         received(value, t)
     }
 
     private fun characteristicWritten(g: BluetoothGatt, status: Int) {
+        val w = inFlight
+        val ms = w?.let { Instant.now().timeIntervalSince(it.started) * 1000 }
+        gattLog.add("onCharacteristicWrite: status ${GattLog.statusName(status)}" +
+            (ms?.let { String.format(java.util.Locale.ROOT, ", %.0f ms after the write call", it) } ?: ", no write was waiting"))
         if (g !== gatt) return
+        if (w == null) {
+            // the late confirmation of a write that timed out while the link was kept: it belongs to that write, not to a later one
+            if (staleWrites > 0) {
+                staleWrites -= 1
+                if (staleWrites == 0) staleTimer?.cancel()
+                gattLog.add("that was the late confirmation of a write that had timed out")
+            }
+            return
+        }
+        if (w.paced) return                                  // a write paced by time (API 31, 32): its callback, if any, is not awaited
         finishWrite(if (status == BluetoothGatt.GATT_SUCCESS) null else LinkError.WriteFailed("Bluetooth status $status"))
     }
 
@@ -630,6 +801,24 @@ class MeterLink(private val context: Context) {
 
     // MARK: writes
 
+    /**
+     * The most bytes one write may carry: the ATT payload, MTU - 3 (opcode and handle), once the stack reported the MTU;
+     * 20 (the payload of the default MTU 23) while it is unknown.  A longer write with response would be sent by the
+     * stack as a long write (prepare / execute), which a simple module may not support; a write without response is cut
+     * by the stack's own limit.  A packet longer than this is therefore cut here into consecutive writes.
+     *
+     * Cutting is safe: the meter receives the writes as a byte stream.  The Bluetooth module hands the bytes to USART2,
+     * whose interrupt puts every received byte into a ring that the packet parser reads byte by byte (firmware
+     * src/ble/bft.s: bft_rx_byte, and bootloader src/bl_ble.s: the packet is assembled byte by byte and dropped only after
+     * GAP_TICKS = 20 ticks, 200 ms, without a byte).  The iPhone code (MeterLink.swift) writes a whole packet and leaves
+     * the cutting to CoreBluetooth, which cuts a long write the same way.  The next piece goes out when the previous
+     * one is confirmed (or after the 20 ms gap), far inside the 200 ms.
+     */
+    private fun payloadLimit(): Int {
+        val m = stats.mtu ?: return DEFAULT_PAYLOAD
+        return max(DEFAULT_PAYLOAD, min(m - 3, MAX_PAYLOAD))
+    }
+
     private fun pumpWrites() {
         if (inFlight != null || writeQueue.isEmpty()) return
         val g = gatt
@@ -638,24 +827,66 @@ class MeterLink(private val context: Context) {
             failWrites(LinkError.NotConnected)
             return
         }
-        val (data, done) = writeQueue.removeFirst()
-        inFlight = PendingWrite(data, Instant.now(), done)
-        lastWrite = Instant.now()
-        val started = if (Build.VERSION.SDK_INT >= 33) {
-            g.writeCharacteristic(c, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
-        } else {
-            @Suppress("DEPRECATION") run {
-                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                c.value = data
-                g.writeCharacteristic(c)
-            }
-        }
-        if (!started) {
-            finishWrite(LinkError.WriteFailed("the Bluetooth stack refused the write"))
+        if (staleWrites > 0) {
+            // an earlier write timed out and its confirmation may still come: a new write could be mistaken for it
+            failQueued(LinkError.WriteFailed("an earlier write is still unconfirmed"))
             return
         }
-        writeTimer = after(WRITE_WAIT) { finishWrite(LinkError.Timeout) }
+        val item = writeQueue.first()
+        if (item.data.isEmpty()) {
+            writeQueue.removeFirst()
+            item.done.complete(Unit)
+            pumpWrites()
+            return
+        }
+        // the write type follows the characteristic: WRITE -> with response (as the iPhone's .withResponse), only
+        // WRITE_NO_RESPONSE -> without response, paced by the write callback (API 33 and newer send it for these writes too)
+        // or by a time gap (API 31, 32)
+        val props = c.properties
+        val canWrite = props and BluetoothGattCharacteristic.PROPERTY_WRITE != 0
+        val canWriteNoResponse = props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0
+        if (!canWrite && !canWriteNoResponse) {
+            writeQueue.removeFirst()
+            rejectWrite(item.done, LinkError.WriteFailed("the meter's characteristic has no write property (${GattLog.propertyNames(props)})"))
+            pumpWrites()
+            return
+        }
+        val type = if (canWrite) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        val paced = type == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE && Build.VERSION.SDK_INT < 33
+        val from = item.offset
+        val chunk = item.data.copyOfRange(from, from + min(item.data.size - from, payloadLimit()))
+        item.offset = from + chunk.size
+        val final = item.offset >= item.data.size
+        if (final) writeQueue.removeFirst()
+        inFlight = PendingWrite(chunk, Instant.now(), item.done, final, paced)
+        lastWrite = Instant.now()
+        val part = if (from == 0 && final) "" else " (bytes $from to ${item.offset - 1} of ${item.data.size})"
+        val started: Boolean
+        var refusal = "the Bluetooth stack refused the write"
+        if (Build.VERSION.SDK_INT >= 33) {
+            val code = g.writeCharacteristic(c, chunk, type)
+            gattLog.add("writeCharacteristic: ${chunk.size} bytes$part, ${GattLog.writeTypeName(type)}, returned ${GattLog.returnName(code)}")
+            started = code == BluetoothGatt.GATT_SUCCESS
+            if (!started) refusal += " (${GattLog.returnName(code)})"
+        } else {
+            @Suppress("DEPRECATION") val sent = run {
+                c.writeType = type
+                c.value = chunk
+                g.writeCharacteristic(c)
+            }
+            started = sent
+            gattLog.add("writeCharacteristic: ${chunk.size} bytes$part, ${GattLog.writeTypeName(type)}, returned $sent")
+        }
+        if (!started) {
+            finishWrite(LinkError.WriteFailed(refusal))
+            return
+        }
+        writeTimer = if (paced) after(NO_RESPONSE_GAP) { finishWrite(null) } else after(WRITE_WAIT) { finishWrite(LinkError.Timeout) }
     }
+
+    /** True while a write that was not confirmed in time need not cost the connection (see finishWrite). */
+    private fun keepLinkAfterTimeout(): Boolean =
+        SystemClock.elapsedRealtime() - connectedAt < FIRST_WINDOW_MS || (linkWrites == 0 && gattLog.notifications > 0)
 
     private fun finishWrite(error: LinkError?) {
         writeTimer?.cancel()
@@ -663,24 +894,51 @@ class MeterLink(private val context: Context) {
         val w = inFlight ?: return
         inFlight = null
         if (error != null) {
-            stats.writeErrors += 1
-            stats.lastWriteError = Instant.now() to (error.message ?: "")
-            w.done.completeExceptionally(error)
+            writeQueue.removeAll { it.done === w.done }      // the rest of a cut packet is dropped with it
+            rejectWrite(w.done, error)
             val g = gatt
             if (error === LinkError.Timeout && g != null) {
+                if (keepLinkAfterTimeout()) {
+                    // within the first FIRST_WINDOW_MS of the link, or with notifications arriving and no write ever confirmed:
+                    // the receiving side works, so the link stays; the confirmation may still come (characteristicWritten
+                    // recognises it), and until it does no new write is started
+                    staleWrites += 1
+                    gattLog.add("write not confirmed within ${WRITE_WAIT.toInt()} s; the link is kept (${gattLog.notifications} notifications, $linkWrites writes confirmed)")
+                    staleTimer?.cancel()
+                    staleTimer = after(STALE_WAIT) {
+                        if (staleWrites > 0 && g === gatt) {
+                            gattLog.add("no late confirmation within ${STALE_WAIT.toInt()} s")
+                            failWrites(LinkError.Cancelled)
+                            gattDisconnect(g, "a write stayed unconfirmed")
+                        }
+                    }
+                    pumpWrites()
+                    return
+                }
                 // a write not confirmed in time: a late confirmation would complete the next write, so the
                 // connection is ended (the disconnect callback searches the meter again while it is wanted)
+                gattLog.add("write not confirmed within ${WRITE_WAIT.toInt()} s")
                 failWrites(LinkError.Cancelled)
-                g.disconnect()
+                gattDisconnect(g, "a write was not confirmed in time")
                 return
             }
         } else {
             stats.writes += 1
-            stats.writeTimes.add(Instant.now().timeIntervalSince(w.started))
-            if (stats.writeTimes.size > LinkStatistics.KEEP) stats.writeTimes.removeAt(0)
-            w.done.complete(Unit)
+            linkWrites += 1
+            if (!w.paced) {
+                stats.writeTimes.add(Instant.now().timeIntervalSince(w.started))
+                if (stats.writeTimes.size > LinkStatistics.KEEP) stats.writeTimes.removeAt(0)
+            }
+            if (w.final) w.done.complete(Unit)
         }
         pumpWrites()
+    }
+
+    /** Counts a failed write and hands the error to the caller that waits for it. */
+    private fun rejectWrite(done: CompletableDeferred<Unit>, error: LinkError) {
+        stats.writeErrors += 1
+        stats.lastWriteError = Instant.now() to (error.message ?: "")
+        done.completeExceptionally(error)
     }
 
     private fun failWrites(e: LinkError) {
@@ -690,9 +948,14 @@ class MeterLink(private val context: Context) {
             inFlight = null
             it.done.completeExceptionally(e)
         }
+        failQueued(e)
+    }
+
+    /** Fails the writes still waiting in the queue (not the one in flight). */
+    private fun failQueued(e: LinkError) {
         val q = ArrayList(writeQueue)
         writeQueue.clear()
-        for ((_, c) in q) c.completeExceptionally(e)
+        for (item in q) item.done.completeExceptionally(e)
     }
 
     companion object {
@@ -707,6 +970,15 @@ class MeterLink(private val context: Context) {
         const val L2_IDLE_FLUSH = 0.5
         const val NOT_FOUND = "no 121GW found: meter on, Bluetooth on (long PEAK), other Bluetooth apps closed?"
         private const val MTU_REQUEST = 247
+        private const val MTU_DELAY = 0.6           // seconds between STATE_CONNECTED and the MTU request (the first request is dropped by some phones)
+        private const val RECONNECT_PAUSE = 1.0     // seconds between close() and the next connection try after status 133 / 8 / 62
+        private const val CONNECT_RETRIES = 3       // tries after the first one, so at most 4 connection attempts in a row
+        private val RETRY_STATUSES = intArrayOf(133, 8, 62)
+        private const val DEFAULT_PAYLOAD = 20      // ATT payload of the default MTU 23, used while the MTU is unknown
+        private const val MAX_PAYLOAD = 512         // the longest attribute value (ATT)
+        private const val NO_RESPONSE_GAP = 0.02    // seconds between writes without response where no callback paces them (API 31, 32)
+        private const val FIRST_WINDOW_MS = 10_000L // a write timeout in the first seconds of the link does not end it
+        private const val STALE_WAIT = 20.0         // seconds a timed-out write may stay unconfirmed before the link is ended after all
         private const val MTU_WAIT = 3.0            // seconds to wait for the MTU answer of a module that does not give one
         private const val CCCD_OFF_DELAY_MS = 250L // time for the "notifications off" write to go out before the disconnect
         private const val CLOSE_DELAY_MS = 1500L    // Android needs a moment to send the disconnect before close()

@@ -1,6 +1,7 @@
 // The diagnosis report (Meter page, "Make report"; ports Model/Report.swift): one text file with what the app knows
-// about the meter and the link, to attach to a GitHub issue (companion report.py).  Anonymised over the whole text at the
-// end: no Bluetooth address, no UUID, no file path, no device name.
+// about the meter and the link and, in section [bluetooth diagnosis], about the phone's Bluetooth, to attach to a GitHub
+// issue (companion report.py).  Anonymised over the whole text at the end: no Bluetooth address, no file path, no device
+// name, no UUID (except the GATT table of the Bluetooth diagnosis).
 
 package io.github.zombu4.meter121.model
 
@@ -104,6 +105,11 @@ suspend fun MeterController.buildReport(): String {
         l.add("  damaged pieces (length: first bytes):")
         for ((n, b) in pieces) l.add("    $n: ${Frames.hexSpaced(b)}")
     }
+    // the Bluetooth diagnosis keeps the service and characteristic UUIDs (they name the module's GATT table, not a person)
+    val diagFrom = l.size
+    l.add("[bluetooth diagnosis]")
+    l.addAll(link.diagnosisLines())
+    val diagTo = l.size
     l.add("[meter link counters]")
     l.addAll(xdiagCollect())
     l.add("[update]")
@@ -122,11 +128,15 @@ suspend fun MeterController.buildReport(): String {
     l.add(row("extended diagnosis", if (prefs.extendedDiagnosis) "on" else "off"))
     l.add("[events]")
     for (e in events) l.add("  ${t(e.t)} ${e.text}")
-    return anonymise(l.joinToString("\n") + "\n")
+    fun text(from: Int, to: Int): String = l.subList(from, to).joinToString("\n") + "\n"
+    return anonymise(text(0, diagFrom)) + anonymise(text(diagFrom, diagTo), keepUuids = true) + anonymise(text(diagTo, l.size))
 }
 
-/** The text with Bluetooth addresses, UUIDs, file paths and the phone's name replaced by placeholders. */
-fun MeterController.anonymise(text: String): String {
+/**
+ * The text with Bluetooth addresses, UUIDs, file paths and the phone's name replaced by placeholders; `keepUuids` leaves the
+ * UUIDs (the GATT table of the Bluetooth diagnosis, which is the point of that section).
+ */
+fun MeterController.anonymise(text: String, keepUuids: Boolean = false): String {
     var s = text
     val patterns = listOf(
         "\\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b" to "<id>",
@@ -134,7 +144,7 @@ fun MeterController.anonymise(text: String): String {
         "\\b[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}\\b" to "<address>",
         "(?:file://)?/(?:var|private|Users|tmp|data|storage|sdcard|mnt)/[^\\s,;]*" to "<path>",
     )
-    for ((p, r) in patterns) s = s.replace(Regex(p), r)
+    for ((p, r) in patterns) if (!(keepUuids && r == "<id>")) s = s.replace(Regex(p), r)
     val name = try {
         Settings.Global.getString(app.contentResolver, "device_name")
     } catch (_: Exception) {
