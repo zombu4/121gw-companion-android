@@ -233,6 +233,9 @@ fun BenchPage(
     title: String,
     maxWidth: Dp = 720.dp,
     statusBarInset: Boolean = true,      // false when a navigation bar above the page already takes the status-bar area
+    // rows kept above the floating tab bar under the scrolling content (the Live page's keys): on a short screen the
+    // keys stay in view instead of scrolling under the bar (GitHub issue 44: OnePlus LE2125 with 3-button navigation)
+    footer: (@Composable ColumnScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = bench()
@@ -254,7 +257,20 @@ fun BenchPage(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 content = content,
             )
-            Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars).height(TAB_BAR_CLEARANCE))
+            if (footer == null) Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars).height(TAB_BAR_CLEARANCE))
+        }
+        if (footer != null) {
+            Column(
+                Modifier.fillMaxWidth().background(c.background),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Column(
+                    Modifier.widthIn(max = maxWidth).fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    content = footer,
+                )
+                Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars).height(TAB_BAR_CLEARANCE))
+            }
         }
     }
 }

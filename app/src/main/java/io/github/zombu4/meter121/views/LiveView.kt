@@ -70,13 +70,12 @@ fun LiveView() {
             }
         }
     } else {
-        BenchPage("Live") {
+        BenchPage("Live", footer = { KeyPad() }) {      // the keys stay above the tab bar on every screen height
             LCDPanel(meter.reading, meter.stale, meter.desk)
             meter.link2Note?.let { NoteText(it) }
             StatsPanel()
             DerivedPanel()
             MiniTrend()
-            KeyPad()
         }
     }
 }
