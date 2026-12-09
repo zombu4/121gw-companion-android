@@ -14,7 +14,6 @@ import io.github.zombu4.meter121.kit.NotePlacer
 import io.github.zombu4.meter121.kit.NoteRow
 import io.github.zombu4.meter121.kit.Reading
 import io.github.zombu4.meter121.kit.Session
-import io.github.zombu4.meter121.kit.timeIntervalSince
 import java.io.File
 import java.io.FileOutputStream
 import java.time.Instant
@@ -34,7 +33,6 @@ class Recorder(private val context: Context) {
     private val pending = StringBuilder()
     private var placer: NotePlacer? = null              // voice notes: rows wait here for their phrases
     private var trigger = LogTrigger()                  // which readings get a row
-    private var flushedAt: Instant = Instant.EPOCH
 
     val folder: File get() = recordingsFolder(context)
 
@@ -57,7 +55,6 @@ class Recorder(private val context: Context) {
         start = now
         pending.setLength(0)
         this.trigger = trigger
-        flushedAt = now
         placer = if (withNotes) NotePlacer() else null
         notes = 0
         return u
@@ -76,8 +73,9 @@ class Recorder(private val context: Context) {
         } else {
             pending.append(Session.csvRow(r, format))
         }
-        // a sparse trigger would keep a row in memory for minutes: write at least once a second
-        if (rows % 50 == 0 || (pending.isNotEmpty() && Instant.now().timeIntervalSince(flushedAt) >= 1)) flush()
+        // every row goes to the file at once: a crash or the system ending the app loses no row (with the earlier
+        // 50 rows / 1 s rule an accepted row could wait in memory until the next accepted one, minutes with a sparse trigger)
+        flush()
     }
 
     /** A voice note; it is written with its row (or alone, when it came too late for it). */
@@ -86,6 +84,7 @@ class Recorder(private val context: Context) {
         if (out == null || pl == null) return
         notes += 1
         write(pl.add(p))
+        flush()
     }
 
     private fun write(rowsOut: List<NoteRow>) {
@@ -113,15 +112,17 @@ class Recorder(private val context: Context) {
     private fun flush() {
         val o = out ?: return
         if (pending.isEmpty()) return
+        val at = try { o.channel.position() } catch (_: java.io.IOException) { null }
         try {
             o.write(pending.toString().toByteArray(Charsets.UTF_8))
             o.flush()
         } catch (_: java.io.IOException) {
-            // a full disk: the rows stay in memory and are tried again at the next flush
+            // a full disk: the rows stay in memory and are tried again at the next flush; the file is cut back to where
+            // the write began, so a part written before the failure is not written twice
+            if (at != null) try { o.channel.truncate(at) } catch (_: java.io.IOException) { }
             return
         }
         pending.setLength(0)
-        flushedAt = Instant.now()
     }
 
     /** A recording in the folder. */

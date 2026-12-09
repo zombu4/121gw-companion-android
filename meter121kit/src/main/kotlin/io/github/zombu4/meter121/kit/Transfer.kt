@@ -116,6 +116,13 @@ open class TransferError(val reason: String) : Exception(reason) {
 }
 
 /**
+ * END went out but no answer came back: its retries were used up, or the link failed while it was sent again (the meter
+ * restarts half a second after it answers END, and the restart drops the link).  Whether END was accepted is then
+ * decided by what the meter reports after its restart.  (equals compares the reason only: test the type with `is`.)
+ */
+class NoEndAnswer(reason: String) : TransferError(reason)
+
+/**
  * Answers of one kind, pushed by the controller as frames arrive, taken by a running operation (thread-safe: an
  * operation's coroutine may run off the main thread).
  */
@@ -228,10 +235,27 @@ class Sender(private val send: SenderSend) {
         startAnswered = o.startAnswered; file = o.file; sent = o.sent
     }
 
-    internal suspend fun ask(pkt: ByteArray, seq: Int, timeout: Double): Pair<Int, Int> {
+    /** Added to "no answer": the page Ld must stay shown.  runBoot clears it (the bootloader shows -IAP-). */
+    @Volatile private var hint = " (is \"Ld-bt\" still shown on the meter?)"
+
+    /**
+     * Send [pkt] until the answer with [seq] comes, [Transfer.retries] times at most.  [isEnd]: the packet is END, whose
+     * missing answer throws [NoEndAnswer]; a send that fails after END went out once is the meter's restart (the link
+     * drops with it) and throws [NoEndAnswer] at once.  Every other missing answer throws a plain [TransferError].
+     */
+    internal suspend fun ask(pkt: ByteArray, seq: Int, timeout: Double, isEnd: Boolean = false): Pair<Int, Int> {
+        var sentOnce = false
         for (attempt in 0 until Transfer.retries) {
             answers.clear()
-            send(pkt)
+            try {
+                send(pkt)
+            } catch (e: kotlin.coroutines.cancellation.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isEnd && sentOnce) throw NoEndAnswer("no answer to packet $seq, then the link failed (${e.message ?: e})")
+                throw e
+            }
+            sentOnce = true
             mutate { sends += 1 }
             val sent = nowSeconds()
             val end = sent + timeout
@@ -261,7 +285,8 @@ class Sender(private val send: SenderSend) {
                 }
             }
         }
-        throw TransferError("no answer to packet $seq (is \"Ld-bt\" still shown on the meter?)")
+        val text = "no answer to packet $seq$hint"
+        throw if (isEnd) NoEndAnswer(text) else TransferError(text)
     }
 
     /** True when the meter answers a status request, i.e. it shows the page Ld. */
@@ -325,7 +350,7 @@ class Sender(private val send: SenderSend) {
                 n += 1
                 done = minOf(total, n * Transfer.maxPayload)
             }
-            val (endStatus, info) = ask(Transfer.packet(Transfer.tEnd, pkts.size), pkts.size, timeoutEnd)
+            val (endStatus, info) = ask(Transfer.packet(Transfer.tEnd, pkts.size), pkts.size, timeoutEnd, isEnd = true)
             status = endStatus
             if (status == 0x14 || status == 0x15) {
                 throw TransferError(
@@ -358,6 +383,7 @@ class Sender(private val send: SenderSend) {
     suspend fun runBoot(
         data: ByteArray, kind: Int = Transfer.kindFirmware, version: Int? = null, deflate: Deflate? = null,
     ) {
+        hint = ""                                     // the bootloader shows -IAP-: there is no page to keep shown
         val packed = deflate != null
         val stream = if (packed) Transfer.packStream(data, deflate) else data
         val pkts = Transfer.dataPackets(stream)
@@ -440,7 +466,7 @@ class Sender(private val send: SenderSend) {
                 }
                 if (stalled) delay(300)
             }
-            val (endStatus, _) = ask(Transfer.packet(Transfer.tEnd, pkts.size), pkts.size, timeoutStart)
+            val (endStatus, _) = ask(Transfer.packet(Transfer.tEnd, pkts.size), pkts.size, timeoutStart, isEnd = true)
             if (endStatus != 0) throw TransferError("END: ${Transfer.text(Transfer.bootStatusText, endStatus)}")
         } finally {
             val elapsed = nowSeconds() - t0

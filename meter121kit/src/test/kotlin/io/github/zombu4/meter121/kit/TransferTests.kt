@@ -14,8 +14,13 @@ class FakeReceiver(
     val lose: MutableMap<String, Int> = mutableMapOf(),
     val damage: MutableMap<String, Int> = mutableMapOf(),
     val boot: Boolean = false,
+    /** END sends after which the link fails (the meter restarted); null: never. */
+    val failEndAfter: Int? = null,
 ) {
+    class LinkDown : Exception("not connected")
+
     val sender: Sender = Sender { pkt -> receive(pkt) }
+    var ends = 0
     var expected = 0
     val received = ByteArrayOutputStream()
     var start: ByteArray? = null
@@ -35,6 +40,11 @@ class FakeReceiver(
         val type = pkt[2].u8
         val seq = pkt[3].u8 or (pkt[4].u8 shl 8)
         val n = pkt[5].u8
+        if (type == Transfer.tEnd) {
+            ends += 1
+            val f = failEndAfter
+            if (f != null && ends > f) throw LinkDown()
+        }
         val key = "$type/$seq"
         val dm = damage[key]
         if (dm != null && dm > 0) {
@@ -65,6 +75,63 @@ class FakeReceiver(
 class TransferTests {
     private val image: ByteArray = ByteArray(2560) { (it % 256).toByte() }
     private val n: Int get() = (image.size + Transfer.maxPayload - 1) / Transfer.maxPayload
+
+    // A missing END answer is NoEndAnswer (the caller leaves it to the meter's report after its restart); a missing
+    // answer to any other packet is a plain TransferError (critique C2 / C3, 2026-12-08).  TransferError.equals compares
+    // the reason only: the type is tested with `is`.
+    private fun failure(block: suspend () -> Unit): Throwable = runBlocking {
+        try {
+            block()
+            throw AssertionError("no error")
+        } catch (e: AssertionError) {
+            throw e
+        } catch (e: Throwable) {
+            e
+        }
+    }
+
+    @Test
+    fun testEndUnansweredPageLd() {
+        val m = FakeReceiver(lose = mutableMapOf("3/$n" to 99))
+        val e = failure { m.sender.run(image) }
+        assertTrue(e is NoEndAnswer, e.toString())
+        assertTrue(e.message!!.contains("no answer to packet $n"))
+        assertTrue(e.message!!.contains("Ld-bt"))
+    }
+
+    @Test
+    fun testEndUnansweredBootloaderHasNoPageHint() {
+        val m = FakeReceiver(lose = mutableMapOf("3/$n" to 99), boot = true)
+        val e = failure { m.sender.runBoot(image) }
+        assertTrue(e is NoEndAnswer, e.toString())
+        assertTrue(!e.message!!.contains("Ld-bt"))
+    }
+
+    @Test
+    fun testDataOrStartUnansweredIsNotNoEndAnswer() {
+        for (key in listOf("1/0", "2/5")) {
+            val m = FakeReceiver(lose = mutableMapOf(key to 99))
+            val e = failure { m.sender.run(image) }
+            assertTrue(e is TransferError && e !is NoEndAnswer, "$key: $e")
+        }
+    }
+
+    @Test
+    fun testLinkFailsAfterEndWentOut() {
+        for (boot in listOf(false, true)) {
+            val m = FakeReceiver(lose = mutableMapOf("3/$n" to 99), boot = boot, failEndAfter = 1)
+            val e = failure { if (boot) m.sender.runBoot(image) else m.sender.run(image) }
+            assertTrue(e is NoEndAnswer, e.toString())
+            assertTrue(e.message!!.contains("then the link failed (not connected)"), e.message)
+        }
+    }
+
+    @Test
+    fun testLinkFailsAtTheFirstEndSend() {
+        val m = FakeReceiver(failEndAfter = 0)
+        val e = failure { m.sender.run(image) }
+        assertTrue(e is FakeReceiver.LinkDown, e.toString())
+    }
 
     @Test
     fun testCleanTransfer() {

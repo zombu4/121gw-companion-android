@@ -16,6 +16,7 @@ import io.github.zombu4.meter121.kit.Feature
 import io.github.zombu4.meter121.kit.Frames
 import io.github.zombu4.meter121.kit.InstallPlan
 import io.github.zombu4.meter121.kit.MeterFacts
+import io.github.zombu4.meter121.kit.NoEndAnswer
 import io.github.zombu4.meter121.kit.Releases
 import io.github.zombu4.meter121.kit.SHA256
 import io.github.zombu4.meter121.kit.Sender
@@ -185,9 +186,28 @@ suspend fun MeterController.checkRelease(force: Boolean = false) {
     }
 }
 
-// MARK: downloads (kept in the cache folder, so a second meter needs no download)
+// MARK: downloads (from GitHub for every update, checked; nothing is kept between updates)
 
-private fun MeterController.cache(): File = File(app.cacheDir, "releases")
+/**
+ * Delete the release files app 1.2.1 and older kept in cacheDir/releases, best effort: only EEVBlog.bin, install.bin and
+ * blimage.bin in the tag folders, then the folders this left empty.  Never cacheDir itself (it also holds the reports
+ * shared with other apps, Report.kt).
+ */
+private fun MeterController.removeOldCache() {
+    val root = File(app.cacheDir, "releases")
+    try {
+        root.listFiles()?.forEach { folder ->
+            if (!folder.isDirectory) return@forEach
+            for (name in listOf("EEVBlog.bin", "install.bin", "blimage.bin", "EEVBlog.bin.tmp", "install.bin.tmp", "blimage.bin.tmp")) {
+                File(folder, name).delete()
+            }
+            folder.delete()                                       // only when empty
+        }
+        root.delete()                                             // only when empty
+    } catch (_: SecurityException) {
+        // the files are no longer read: a leftover does no harm
+    }
+}
 
 private suspend fun zipChecked(tag: String, zname: String): ZipReader {
     val r1 = httpGet(Releases.asset(tag, zname).toString())
@@ -200,57 +220,30 @@ private suspend fun zipChecked(tag: String, zname: String): ZipReader {
 }
 
 suspend fun MeterController.firmwareImage(tag: String): ByteArray {
-    val path = File(File(cache(), tag), "EEVBlog.bin")
-    val cached = try { if (path.isFile) path.readBytes() else null } catch (_: java.io.IOException) { null }
-    if (cached != null && Releases.checkImage(cached) == null) return cached
+    removeOldCache()
     val zname = "firmware-$tag.zip"
     val z = zipChecked(tag, zname)
     if (!z.names.contains("2_fast/EEVBlog.bin")) throw TransferError("$zname has no 2_fast/EEVBlog.bin")
     val data = z.read("2_fast/EEVBlog.bin")
     Releases.checkImage(data)?.let { throw TransferError("$zname: not a 121GW application image: $it") }
-    path.parentFile?.mkdirs()
-    writeAtomic(path, data)
     return data
-}
-
-/** Writes through a temp file in the same folder and renames it over the target (Swift: .atomic), so a killed app never leaves half a cache file. */
-private fun writeAtomic(target: File, data: ByteArray) {
-    val tmp = File(target.parentFile, target.name + ".tmp")
-    try {
-        java.io.FileOutputStream(tmp).use { out ->
-            out.write(data)
-            out.fd.sync()
-        }
-        java.nio.file.Files.move(tmp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-    } finally {
-        tmp.delete()                                              // only still there when the write or the move failed
-    }
 }
 
 /** The two files of a bootloader release: install.bin (the first install through the SD card) and blimage.bin. */
 class BootloaderFiles(val install: ByteArray, val image: ByteArray)
 
 suspend fun MeterController.bootloaderFiles(tag: String): BootloaderFiles {
-    val folder = File(cache(), tag)
-    val pi = File(folder, "install.bin")
-    val pb = File(folder, "blimage.bin")
-    val i0 = try { if (pi.isFile) pi.readBytes() else null } catch (_: java.io.IOException) { null }
-    val b0 = try { if (pb.isFile) pb.readBytes() else null } catch (_: java.io.IOException) { null }
-    // accepted only when install.bin is valid and blimage.bin is the bootloader inside it (install.bin[0x500...]), as the download below derives it
-    if (i0 != null && b0 != null && Releases.checkInstall(i0) == null && b0.isNotEmpty() &&
-        i0.size >= 0x500 + b0.size && i0.copyOfRange(0x500, 0x500 + b0.size).contentEquals(b0)) return BootloaderFiles(i0, b0)
+    removeOldCache()
     val zname = "bootloader-$tag.zip"
     val z = zipChecked(tag, zname)
     if (!z.names.contains("install.bin") || !z.names.contains("blimage.bin")) throw TransferError("$zname lacks install.bin or blimage.bin")
     val inst = z.read("install.bin")
     val boot = z.read("blimage.bin")
     Releases.checkInstall(inst)?.let { throw TransferError("$zname: $it") }
+    Releases.checkBootloaderImage(boot)?.let { throw TransferError("$zname: blimage.bin: $it") }
     if (inst.size < 0x500 + boot.size || !inst.copyOfRange(0x500, 0x500 + boot.size).contentEquals(boot)) {
         throw TransferError("$zname: install.bin and blimage.bin hold different bootloaders")
     }
-    folder.mkdirs()
-    writeAtomic(pi, inst)
-    writeAtomic(pb, boot)
     return BootloaderFiles(inst, boot)
 }
 
@@ -310,10 +303,13 @@ private suspend fun MeterController.updateFirmware(pick: InstallPick?) {
             throw TransferError("${p.text} has ${data.size} bytes; the two-part bootloader takes firmware images of at most ${Releases.blFirmwareMax} bytes")
         }
         enterUpdateMode()
-        bootSend(data, Transfer.kindFirmware, null, p.text)
+        // a missing END answer is left to the restart: START erased the firmware mark (bootloader bl_ble.s), so the
+        // meter comes back with a firmware only when END was accepted
+        val missed = bootSend(data, Transfer.kindFirmware, null, p.text)
+        if (missed != null) updateSender?.let { endMissed(it, missed) }
         val expect = p.expect
         waitRestart({ mode == MeterMode.FIRMWARE && (expect == null || version == expect) },
-            failure = "the meter did not come back with ${p.text}", what = "it starts ${p.text}")
+            failure = "the meter did not come back with ${p.text}" + missedText(missed), what = "it starts ${p.text}")
         update.message = ""
     } else {
         val s = Sender { link.send(it) }
@@ -335,6 +331,7 @@ private suspend fun MeterController.updateBootloader(pick: InstallPick?) {
     update.step = p.text
     update.message = if (p.data == null) "getting ${p.text} from the releases" else "checking ${p.text}"
     var first: ByteArray? = null
+    var missed: NoEndAnswer? = null
     val boot: ByteArray
     if (p.data != null) {
         boot = p.data
@@ -355,18 +352,31 @@ private suspend fun MeterController.updateBootloader(pick: InstallPick?) {
         val deflate: ((ByteArray) -> ByteArray?)? = if (has(Feature.PACKED)) Zip::deflate else null
         try {
             sendTracked(s, p.text, inst.size) { s.run(inst, Transfer.kindInstall, deflate) }
-        } catch (e: TransferError) {
-            // F-1.03 as first built could restart before its END answer: the meter's own report decides
-            if (!e.reason.contains("no answer to packet")) throw e
+        } catch (e: NoEndAnswer) {
+            // only a missing END answer is left to the restart (F-1.03 as first built could restart before its END
+            // answer): the meter reports EEVblog's bootloader until the install was done.  A missing answer to START
+            // or DATA is an error: the meter never got END and wrote nothing
+            missed = endMissed(s, e)
         }
     } else {
+        val before = bootloader
         enterUpdateMode()
         val ver = if (p.expect != null) Version.fromMeterText(p.text, prefix = 'B') else null
-        bootSend(boot, Transfer.kindBootloader, ver?.let { (it.a shl 16) or (it.b shl 8) or it.c }, p.text)
+        missed = bootSend(boot, Transfer.kindBootloader, ver?.let { (it.a shl 16) or (it.b shl 8) or it.c }, p.text)
+        // a bootloader transfer leaves the firmware mark: after a refused END the old bootloader starts the old firmware
+        // too.  Only an expected version other than the one before (known) tells an accepted END from a refused one
+        val m = missed
+        if (m != null) {
+            if (p.expect == null || before == null || p.expect == before) throw m
+            updateSender?.let { endMissed(it, m) }
+        }
     }
     val expect = p.expect
-    waitRestart({ if (expect != null) bootloader == expect else mode == MeterMode.FIRMWARE },
-        failure = if (expect != null) "the meter did not report bootloader ${p.text}" else "the meter did not restart into its firmware",
+    // mode FIRMWARE too: in update mode `bootloader` is the running one already, which a reinstall of the same version
+    // would match before any restart; mode FIRMWARE comes only from a running firmware's version answer
+    waitRestart({ mode == MeterMode.FIRMWARE && (expect == null || bootloader == expect) },
+        failure = (if (expect != null) "the meter did not report bootloader ${p.text}" else "the meter did not restart into its firmware") +
+            missedText(missed),
         what = "it starts bootloader ${p.text}")
     update.message = ""
 }
@@ -440,13 +450,35 @@ private suspend fun MeterController.waitRestart(
     if (!ready()) throw TransferError(failure)
 }
 
-private suspend fun MeterController.bootSend(data: ByteArray, kind: Int, version: Int?, text: String) {
+/**
+ * Send [data] to the bootloader in update mode.  Returns null, or the [NoEndAnswer] when END went out and its answer did
+ * not come (the caller decides by the meter's report after the restart); other errors are thrown.
+ */
+private suspend fun MeterController.bootSend(data: ByteArray, kind: Int, version: Int?, text: String): NoEndAnswer? {
     val s = Sender { link.send(it) }
     updateSender = s
     val packed = Version.fromMeterText(bootloader, prefix = 'B')?.let { it >= Version.packedBootloader } ?: false
     val deflate: ((ByteArray) -> ByteArray?)? = if (packed) Zip::deflate else null
-    sendTracked(s, text, data.size) { s.runBoot(data, kind, version, deflate) }
+    return try {
+        sendTracked(s, text, data.size) { s.runBoot(data, kind, version, deflate) }
+        null
+    } catch (e: NoEndAnswer) {
+        e
+    }
 }
+
+/** A transfer whose END answer did not come, left to the restart: progress full (as sendTracked after a transfer that ended well); the transfer record keeps the missing answer. */
+private fun MeterController.endMissed(s: Sender, e: NoEndAnswer): NoEndAnswer {
+    if (s.total > 0) {
+        update.done = s.total
+        update.total = s.total
+    }
+    event("END answer missing: the meter's report after the restart decides (${e.reason})")
+    return e
+}
+
+/** The end of an update's failure message: why the restart decided (a missing END answer), or nothing. */
+private fun missedText(missed: NoEndAnswer?): String = if (missed == null) "" else " (the END answer did not come: ${missed.reason})"
 
 private suspend fun MeterController.sendTracked(s: Sender, text: String, total: Int, job: suspend () -> Unit) {
     update.phase = UpdatePhase.SENDING
