@@ -219,6 +219,7 @@ class SettingsClient(
                     answer = c.request(
                         MeterSettings.tGet, bytesOf(start, most) + (if (userCont) bytesOf(1) else ByteArray(0)),
                         timeout = MeterSettings.getPageWait, retries = 1,
+                        answer = CardProtocol.answerHead + most * (if (userCont) 4 else 3),
                     )
                     break
                 } catch (e: Exception) {

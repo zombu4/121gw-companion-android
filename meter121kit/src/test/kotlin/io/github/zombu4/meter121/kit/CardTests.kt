@@ -138,7 +138,7 @@ class CardTests {
             val m = fake()
             m.loseChunks = mutableMapOf(3 to 2)
             m.damageChunk = mutableMapOf(5 to 1)
-            m.client.minTimeout = 0.0
+            m.client.blockTime = 0.0
             val card = Card(m.client)
             val dir = tempDir()
             try {
@@ -149,6 +149,17 @@ class CardTests {
                 dir.parentFile.deleteRecursively()
             }
         }
+    }
+
+    /** GitHub issue 49: with link 2 on, each request waits for the blocks of its own largest answer. */
+    @Test
+    fun testLink2WaitSizedToTheAnswer() {
+        val m = fake()
+        assertEquals(0.0, m.client.l2Wait())                                          // link 2 off
+        m.client.blockTime = 0.08
+        assertEquals(2.0 * 17 * 0.08 + 1.0, m.client.l2Wait(), 1e-9)                  // 243 bytes: 17 blocks
+        assertEquals(2.0 * 2 * 0.08 + 1.0, m.client.l2Wait(CardProtocol.answerHead + 16), 1e-9)
+        assertEquals(2.0 * 10 * 0.08 + 1.0, m.client.l2Wait(CardProtocol.answerHead + 128), 1e-9)
     }
 
     @Test

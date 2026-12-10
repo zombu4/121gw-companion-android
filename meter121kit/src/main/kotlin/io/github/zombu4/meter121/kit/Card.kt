@@ -46,6 +46,8 @@ object CardProtocol {
     )
     private val cardStep = mapOf(1 to "open", 2 to "seek", 3 to "read", 4 to "delete", 5 to "getfree / close", 6 to "format")
     const val chunk = Transfer.maxPayload                    // 232
+    const val answerHead = 11                                // B5 5B 82 seq(2) len(1) status(1) field(2) .. crc16(2)
+    const val answerMax = answerHead + chunk                 // 243: the largest answer (bftsd.s: 8 + 3 + 232)
     const val window = 8192
     const val windowZ = 4096
     const val listEnd = 0x8000
@@ -224,13 +226,23 @@ class CardClient(private val send: SenderSend, val answers: AnswerQueue<ByteArra
 
     private var seq = 0
     @Volatile var cancelled = false                           // set by the page
-    @Volatile var minTimeout = 0.0                            // link 2: the time a whole answer takes at the block pace
+    @Volatile var blockTime = 0.0                             // link 2: seconds of one block at the pace; 0 without link 2
 
-    /** (status, field, data) of the answer; CardError after `retries` sends without one. */
+    /** Seconds a request waits at least with link 2 on for an answer of at most [answer] bytes: twice its TEXT blocks
+     *  (15 bytes each) at the block pace, plus a second; 0 without link 2. */
+    fun l2Wait(answer: Int = CardProtocol.answerMax): Double {
+        if (blockTime <= 0.0) return 0.0
+        val blocks = (answer + Link2Block.textMax - 1) / Link2Block.textMax
+        return 2.0 * blocks * blockTime + 1.0
+    }
+
+    /** (status, field, data) of the answer; CardError after `retries` sends without one.  [answer]: the most bytes the
+     *  answer can have (GitHub issue 49: a small piece waits for its own blocks with link 2 on, not the largest answer's). */
     suspend fun request(
         type: Int, payload: ByteArray = ByteArray(0), timeout: Double? = null, retries: Int = CardClient.retries,
+        answer: Int = CardProtocol.answerMax,
     ): Triple<Int, Int, ByteArray> {
-        val t = maxOf(timeout ?: timeouts[type] ?: 10.0, minTimeout)
+        val t = maxOf(timeout ?: timeouts[type] ?: 10.0, l2Wait(answer))
         seq = (seq + 1) and 0xFFFF
         val mySeq = seq
         val pkt = Transfer.packet(type, mySeq, payload)
@@ -441,7 +453,8 @@ class Card(
                 var field = 0
                 var d = ByteArray(0)
                 try {
-                    val r = c.request(CardProtocol.tChunk, CardProtocol.chunkRequest(idx, size = sz), timeout = carefulWait(), retries = 1)
+                    val r = c.request(CardProtocol.tChunk, CardProtocol.chunkRequest(idx, size = sz), timeout = carefulWait(), retries = 1,
+                                      answer = CardProtocol.answerHead + sz)
                     status = r.first
                     field = r.second
                     d = r.third

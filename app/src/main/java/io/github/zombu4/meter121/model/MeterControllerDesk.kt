@@ -45,29 +45,20 @@ class SettingsState {
 
 data class DiagState(val values: List<Int> = emptyList(), val text: String = "")
 
-private val L2_ANSWER_MAX = 243                          // bytes of the largest page Ld answer (8 + 3 + 232)
-private val PACKED_MIN_VERSION = Version(1, 3, 2)
-
 /** Folder of the card downloads and the sync: the app's folder on the phone's storage (reachable by USB file transfer). */
 fun MeterController.cardFolder(): File {
     val base = app.getExternalFilesDir(null) ?: app.filesDir
     return File(base, "121GW/card")
 }
 
-/** Seconds a card or settings request waits at least with link 2 on. */
-val MeterController.l2AnswerWait: Double
-    get() {
-        if (!l2c.on) return 0.0
-        val blocks = (L2_ANSWER_MAX + Link2Block.textMax - 1) / Link2Block.textMax
-        return 2.0 * blocks * MeterController.PACE_TICKS[l2c.pace] * Link2Block.tick + 1.0
-    }
+/** Seconds of one link-2 block at the current pace, 0 without link 2 (CardClient.l2Wait sizes each wait from it). */
+val MeterController.l2BlockTime: Double
+    get() = if (l2c.on) MeterController.PACE_TICKS[l2c.pace] * Link2Block.tick else 0.0
 
-/** Card and settings answers in small pieces: an old BLE112 link without link 2 blocks on page Ld. */
+/** Card answers in small, adaptive pieces on every old BLE112 link, link 2 on or off: link 2 repairs damaged bytes inside
+ *  a block, but a block the phone's Bluetooth loses takes the whole answer with it (GitHub issue 49). */
 val MeterController.smallPieces: Boolean
-    get() {
-        val ldBlocks = l2c.on && (versionNumber?.let { it >= PACKED_MIN_VERSION } ?: false)
-        return carefulWanted && !ldBlocks
-    }
+    get() = carefulWanted
 
 /** READZ for card reads: true from F-1.32; null while the version is not known (asked once); false otherwise. */
 val MeterController.packedCard: Boolean?
@@ -79,7 +70,7 @@ val MeterController.packedCard: Boolean?
 
 fun MeterController.cardClient(): CardClient {
     val c = CardClient({ link.send(it) }, extAnswers)
-    c.minTimeout = l2AnswerWait
+    c.blockTime = l2BlockTime
     return c
 }
 
