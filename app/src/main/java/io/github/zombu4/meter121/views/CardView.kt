@@ -111,7 +111,7 @@ fun CardView() {
         )
         Hairline()
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            if (meter.desk && meter.has(Feature.LEAVE_LD)) {
+            if (meter.desk && meter.canLeaveLd) {
                 BenchButton("Leave page Ld", onClick = {
                     scope.launch {
                         try {

@@ -49,6 +49,19 @@ class ReleaseTests {
         assertEquals("2026-11-09", r.getValue(Releases.Kind.FIRMWARE).firstOrNull()?.published)
     }
 
+    // B1 (2026-12-15): the version for the bootloader mark; B-0.00 never (the meter would report B-0.00)
+    @Test
+    fun testBootloaderMark() {
+        assertEquals(0x0001_0108, Version.bootloaderMark("B-1.18")?.markWord)
+        assertEquals(0x0009_0909, Version.bootloaderMark("B-9.99")?.markWord)
+        for (bad in listOf(null, "", "EEV", "F-1.18", "B-1.1", "B-0.00", "B-1.1\u0663", " B-1.18")) {
+            assertNull(Version.bootloaderMark(bad), bad ?: "null")
+        }
+        assertEquals(Version(0, 0, 0), Version.fromMeterText("B-0.00", prefix = 'B'))   // the meter's own report
+        val json = """[{"tag_name": "bl-v0.0.0"}, {"tag_name": "bl-v1.1.8"}]"""
+        assertEquals(listOf("B-1.18"), Releases.parse(json.toByteArray()).getValue(Releases.Kind.BOOTLOADER).map { it.text })
+    }
+
     private fun image(sp: Int = 0x2000_8000, reset: Int = 0x0800_6101, size: Int = 4096): ByteArray {
         val d = ByteArray(size)
         for (i in 0 until 4) {

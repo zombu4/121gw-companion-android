@@ -360,9 +360,12 @@ private suspend fun MeterController.updateBootloader(pick: InstallPick?) {
         }
     } else {
         val before = bootloader
+        // the version word of START goes into the bootloader mark the firmware reports: a release's, or the one given
+        // with an own file (FirmwareView); never 0 (the meter would report B-0.00).  Checked before update mode, so a
+        // refusal leaves the meter as it was
+        val ver = Version.bootloaderMark(p.expect) ?: throw OpsError("no version for the bootloader mark: nothing sent")
         enterUpdateMode()
-        val ver = if (p.expect != null) Version.fromMeterText(p.text, prefix = 'B') else null
-        missed = bootSend(boot, Transfer.kindBootloader, ver?.let { (it.a shl 16) or (it.b shl 8) or it.c }, p.text)
+        missed = bootSend(boot, Transfer.kindBootloader, ver.markWord, p.text)
         // a bootloader transfer leaves the firmware mark: after a refused END the old bootloader starts the old firmware
         // too.  Only an expected version other than the one before (known) tells an accepted END from a refused one
         val m = missed

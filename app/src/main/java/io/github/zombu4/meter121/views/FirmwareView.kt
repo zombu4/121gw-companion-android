@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.zombu4.meter121.kit.InstallPlan
 import io.github.zombu4.meter121.kit.Releases
+import io.github.zombu4.meter121.kit.Version
 import io.github.zombu4.meter121.model.InstallPick
 import io.github.zombu4.meter121.model.UpdatePhase
 import io.github.zombu4.meter121.model.cancelUpdate
@@ -55,6 +56,7 @@ fun FirmwareSection() {
     var kind by remember { mutableStateOf(Releases.Kind.FIRMWARE) }
     var pending by remember { mutableStateOf<Pair<InstallPick, InstallPlan>?>(null) }
     var word by remember { mutableStateOf("") }
+    var blVersion by remember { mutableStateOf("") }          // an own bootloader file: its version for the mark (B-A.BC)
     var fileError by remember { mutableStateOf<String?>(null) }
     var checking by remember { mutableStateOf(false) }
     val u = meter.update
@@ -121,15 +123,26 @@ fun FirmwareSection() {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Install ${plan.label} as ${plan.kind.rawValue}?", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 for (w in plan.warnings) Text(w, fontSize = 16.sp)
+                val needVer = pick.kind == Releases.Kind.BOOTLOADER && pick.expect == null
+                val ver = blVersion.trim()
+                if (needVer) {
+                    Text("Version of this bootloader, as its build prints it (it goes into the bootloader mark the meter reports):", fontSize = 16.sp)
+                    BenchTextField(
+                        blVersion, { blVersion = it }, Modifier.fillMaxWidth().border(1.dp, c.hairline, RoundedCornerShape(8.dp)).padding(horizontal = 10.dp),
+                        placeholder = "B-1.18", capitalization = KeyboardCapitalization.Characters,
+                    )
+                }
                 BenchTextField(
                     word, { word = it }, Modifier.fillMaxWidth().border(1.dp, c.hairline, RoundedCornerShape(8.dp)).padding(horizontal = 10.dp),
                     placeholder = "Type ${InstallPlan.word} to go on", capitalization = KeyboardCapitalization.Characters,
                 )
                 BenchButton("Install", onClick = {
-                    meter.runUpdate(if (pick.kind == Releases.Kind.FIRMWARE) "firmware" else "bootloader", mapOf(pick.kind to pick))
+                    val p = if (needVer) InstallPick(pick.kind, ver, pick.tag, pick.data, ver) else pick
+                    meter.runUpdate(if (pick.kind == Releases.Kind.FIRMWARE) "firmware" else "bootloader", mapOf(pick.kind to p))
                     pending = null
                     word = ""
-                }, accent = true, enabled = word == InstallPlan.word)
+                    blVersion = ""
+                }, accent = true, enabled = word == InstallPlan.word && (!needVer || Version.bootloaderMark(ver) != null))
             }
         }
     }

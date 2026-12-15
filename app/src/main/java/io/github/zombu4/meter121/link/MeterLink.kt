@@ -51,9 +51,11 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import io.github.zombu4.meter121.kit.Frame
 import io.github.zombu4.meter121.kit.FrameKind
+import io.github.zombu4.meter121.kit.Link2Block
 import io.github.zombu4.meter121.kit.Link2Decoder
 import io.github.zombu4.meter121.kit.Reassembler
 import io.github.zombu4.meter121.kit.addingTimeInterval
+import io.github.zombu4.meter121.kit.nowSeconds
 import io.github.zombu4.meter121.kit.timeIntervalSince
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -144,6 +146,10 @@ class MeterLink(private val context: Context) {
         private set
     var rxBytes = 0
         private set
+    /** Status frames of this connection that came plain (not in link 2 blocks): the meter's link 2 is off while they
+     *  come (MeterController.link2Request, P7). */
+    var plainStatus = 0
+        private set
     val stats = LinkStatistics()
 
     var reassembler = Reassembler()
@@ -151,9 +157,24 @@ class MeterLink(private val context: Context) {
     var link2 = Link2Decoder()
         private set
 
-    /** True once the controller asked for link 2: only then do the bytes pass the decoder. */
+    /**
+     * True while the bytes pass the decoder: at every connection (the meter keeps link 2 over a Bluetooth disconnect,
+     * firmware IMP-62) until the controller sees a plain answer to the version question, and again once it switches
+     * link 2 on.
+     */
     var link2Expected = false
+        set(v) {
+            if (v == field) return
+            field = v
+            l2Part?.cancel()                       // E1h: a watch over bytes of the other kind ends here
+            l2Part = null
+            link2.clearPartStale()
+        }
     private var l2Idle: Job? = null
+    /** E1h: marks the part of a block the decoder holds as partial once the meter has been quiet Link2Block.quiet. */
+    private var l2Part: Job? = null
+    /** E1h: when the last notification arrived (kit nowSeconds), read by l2Damage. */
+    private var lastRx = 0.0
     private var lastNotification: Instant? = null
 
     private val main = Handler(Looper.getMainLooper())
@@ -724,9 +745,13 @@ class MeterLink(private val context: Context) {
             return
         }
         reassembler = Reassembler()
+        l2Part?.cancel()
+        l2Part = null
         link2 = Link2Decoder()
-        link2Expected = false
+        link2Expected = true
+        lastRx = 0.0
         rxBytes = 0
+        plainStatus = 0
         lastNotification = null
         deviceID = g.device.address
         // ATT MTU as the callback reported it (the old BLE112 gives 23, the BGM220S 247); unknown stays unknown
@@ -768,6 +793,9 @@ class MeterLink(private val context: Context) {
     // MARK: receive
 
     private fun received(chunk: ByteArray, t: Instant) {
+        lastRx = nowSeconds()
+        l2Part?.cancel()
+        l2Part = null
         stats.notifications += 1
         val n = chunk.size
         stats.sizes[if (n <= 20) 0 else if (n <= 64) 1 else if (n <= 244) 2 else 3] += 1
@@ -792,11 +820,28 @@ class MeterLink(private val context: Context) {
                 if (link2 === decoder) deliver(decoder.flush(), Instant.now())
             }
         }
+        if (decoder.locked && decoder.buffer.isNotEmpty() && !decoder.partStale) {
+            l2Part = after(Link2Block.quiet) {
+                if (link2 === decoder && link2Expected) decoder.markPartial()
+            }
+        }
+    }
+
+    /**
+     * E1h: (blocks lost plus parts marked partial, time of the last notification) for CardClient.damage, so a careful
+     * card request is sent again once the meter has been quiet after a damaged answer.  Main thread, as received().
+     */
+    fun l2Damage(): Pair<Int, Double> {
+        val s = link2.stats
+        return Pair(if (link2Expected) s.lost + s.partial else 0, lastRx)
     }
 
     private fun deliver(plain: ByteArray, t: Instant) {
         if (plain.isEmpty()) return
-        for (f in reassembler.feed(plain)) onFrame?.invoke(f, t)
+        for (f in reassembler.feed(plain)) {
+            if (f.kind == FrameKind.STATUS) plainStatus += 1
+            onFrame?.invoke(f, t)
+        }
     }
 
     // MARK: writes

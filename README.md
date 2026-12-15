@@ -25,7 +25,7 @@ works for you at https://github.com/zombu4/121GW-Open-Firmware/issues.
 | Live | the reading drawn as the meter's seven-segment LCD with the decimal point and unit of every mode and range (with the current clamp of firmware F-1.35 set, DCV, ACV, DCmV and ACmV show A or mA as the meter does), the small display, the symbols and the bargraph; statistics; derived values (REL %, 4-20 / 0-20 mA loop %, Pt100 / Pt1000 temperature, a limit test); a minute of trend; the meter's keys (touch and hold for a long press) |
 | Scope | the last 6000 readings on a scope grid with a time base from 10 s to 10 min, stop / run, two cursors |
 | Log | CSV recording (comma or semicolon format) with a trigger: every reading, every interval, on change, on a limit verdict change or on voice; voice notes recognised on the phone only, in a `note` column of the reading's row; the recordings to share or delete |
-| Card | the meter's SD card on the page Ld-bt: list, download (CRC-32 checked), delete, free space, sync to a folder, format |
+| Card | the meter's SD card on the page Ld-bt (from F-1.33 the app shows that page itself for each operation and the page before again afterwards; the meter settings then work on any screen): list, download (CRC-32 checked), delete, free space, sync to a folder, format |
 | Meter | firmware and bootloader versions, the update notice, every published release to install, a `.bin` file of your own, the clock (NTP sync), the meter's SETUP settings, the transfer diagnosis, a shareable diagnosis report |
 | Updates | over Bluetooth through the two-part bootloader's update mode, or through the SD card with EEVblog's bootloader; release archives checked against their published SHA-256 |
 

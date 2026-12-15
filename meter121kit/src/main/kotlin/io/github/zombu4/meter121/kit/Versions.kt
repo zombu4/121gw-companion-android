@@ -14,6 +14,9 @@ data class Version(val a: Int, val b: Int, val c: Int) : Comparable<Version> {
     val firmwareText: String get() = "F-$a.$b$c"
     val bootloaderText: String get() = "B-$a.$b$c"
 
+    /** The version word of an update START: it becomes the bootloader mark the firmware reports (B-A.BC). */
+    val markWord: Int get() = (a shl 16) or (b shl 8) or c
+
     fun has(f: Feature): Boolean = this >= f.since
 
     companion object {
@@ -28,6 +31,14 @@ data class Version(val a: Int, val b: Int, val c: Int) : Comparable<Version> {
             val b = text[4].digitToIntOrNull() ?: return null
             val c = text[5].digitToIntOrNull() ?: return null
             return Version(a, b, c)
+        }
+
+        /** The version for the bootloader mark from "B-A.BC" (ASCII digits only); null for anything else and for B-0.00,
+         *  which as a mark makes the meter report B-0.00 (2026-12-13). */
+        fun bootloaderMark(text: String?): Version? {
+            if (text == null || text.any { it.code > 0x7F }) return null
+            val v = fromMeterText(text, prefix = 'B') ?: return null
+            return if (v == Version(0, 0, 0)) null else v
         }
 
         /** From a release tag "vA.B.C" / "bl-vA.B.C" / "companion-vA.B.C". */
@@ -58,6 +69,8 @@ enum class Feature {
     LINK2,                // F-1.31: link 2 blocks (key codes 0xA8, 0xAA..0xB2)
     PACKED,               // F-1.32: READZ and packed page Ld transfers
     USER_CONTINUITY,      // F-1.33: continuity codes 16 / 17, settings 0x02D and 0x02F
+    METER_API,            // F-1.33: WHERE 0x1B, SHOW 0x1C, settings GET / PUT on every screen (ble/bfapi.s)
+    READ_STALL,           // F-1.39: STATUS 56, card read stalls ended with CMD12 (sd/diskio.s)
     CLAMP;                // F-1.35: setting 0x020 bits 7..5 (CLP), clamp code in status byte 13 (issue 39)
 
     val since: Version
@@ -72,8 +85,9 @@ enum class Feature {
             HEARTBEAT -> Version(1, 2, 6)
             LINK2 -> Version(1, 3, 1)
             PACKED -> Version(1, 3, 2)
-            USER_CONTINUITY -> Version(1, 3, 3)
+            USER_CONTINUITY, METER_API -> Version(1, 3, 3)
             CLAMP -> Version(1, 3, 5)
+            READ_STALL -> Version(1, 3, 9)
         }
 }
 

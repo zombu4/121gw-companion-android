@@ -38,6 +38,9 @@ object Link2Block {
     const val textMax = 15                                   // answer bytes in one TEXT block
     const val tick = 0.01002                                 // the meter's TIM2 tick in seconds
     const val lose = 3                                       // bad blocks in a row before hunting again
+    /** Seconds without a notification after which part of a block counts as damaged (E1h; the longest pause inside
+     *  one card answer of the F-1.46 trace of 2026-12-15 was 0.451 s; companion frames.L2_QUIET). */
+    const val quiet = 0.5
 
     /** The three Reed-Solomon syndromes (roots 1, alpha, alpha^2; firmware l2_parity) of cw[from until to]. */
     fun syndromes(cw: ByteArray, from: Int = 0, to: Int = cw.size): List<Int> =
@@ -74,6 +77,7 @@ object Link2Block {
 data class Link2Stats(
     var blocks: Int = 0, var corrected: Int = 0, var lost: Int = 0, var stale: Int = 0, var readings: Int = 0,
     var meterDropped: Int = 0, var locks: Int = 0,
+    var partial: Int = 0,                                    // E1h: parts of a block left L2 quiet (markPartial)
 )
 
 /** What a feed hands on: the plain bytes for the Reassembler and the rebuilt status frames with their age in seconds. */
@@ -97,12 +101,45 @@ class Link2Decoder {
 
     private class DecodeError(val why: String) : Exception(why)
 
+    /** E1h: part of a block waited Link2Block.quiet (the app's link); the next 20 bytes decide whether it stays. */
+    var partStale = false
+        private set
+    private var staleLen = 0
+
+    /** L2 quiet passed with part of a block held while locked (E1h, companion frames.Link2.mark_partial): counted once
+     *  in stats.partial; the next bytes decide whether the part stays (it and they make the next block exactly). */
+    fun markPartial() {
+        if (!locked || buffer.isEmpty() || partStale) return
+        partStale = true
+        staleLen = buffer.size
+        statsValue.partial += 1
+    }
+
+    /** The link switched the decoder in or out: a stale mark no longer applies. */
+    fun clearPartStale() {
+        partStale = false
+        staleLen = 0
+    }
+
+    /** With 20 bytes after a stale part: keep the part only when the first window is an exact codeword of a valid type
+     *  whose sequence number follows the last block (the exact test alone when no block came since the lock);
+     *  otherwise drop the old bytes, stay locked, and the new bytes are the next block. */
+    private fun partDecide() {
+        val last = seq
+        val next = last == null || ((last + 1) and 0x3F) == (buffer[0].u8 and 0x3F)
+        if (!(Link2Block.exact(buffer, 0) && next)) buffer = buffer.copyOfRange(staleLen, buffer.size)
+        clearPartStale()
+    }
+
     /** (plain bytes for the Reassembler, [(status frame F2, seconds before the chunk arrived)]). */
     fun feed(chunk: ByteArray): Link2Output {
         buffer += chunk
         var plain = ByteArray(0)
         val readings = ArrayList<Pair<ByteArray, Double>>()
         val l = Link2Block.length
+        if (partStale) {
+            if (!locked) clearPartStale() else if (buffer.size >= l) partDecide()
+        }
         while (true) {
             if (!locked) {
                 if (buffer.size < 2 * l) break

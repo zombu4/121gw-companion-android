@@ -88,6 +88,8 @@ fun MeterController.cardRun(op: String, job: suspend (Card, CardClient) -> Unit)
         try {
             ops(op) {
                 val c = cardClient()
+                val l = link
+                c.damage = { l.l2Damage() }        // E1h: careful pieces sent again early; pagers keep null
                 cardCancel = { c.cancelled = true }
                 job(newCard(c), c)
             }
@@ -173,7 +175,7 @@ fun MeterController.settingsClient(c: CardClient): SettingsClient =
 suspend fun MeterController.settingsGet() {
     settings.error = null
     try {
-        val r = ops("settings") { settingsClient(cardClient()).read() }
+        val r = ops("settings", needDesk = !has(Feature.METER_API)) { settingsClient(cardClient()).read() }
         settings.items = r.items
         rememberLogging(r.items, r.interval)
     } catch (e: CancellationException) {
@@ -194,7 +196,7 @@ private fun MeterController.rememberLogging(items: List<SettingItem>, interval: 
 suspend fun MeterController.settingsPut(id: Int, value: Int) {
     settings.error = null
     try {
-        val items = ops("settings") { settingsClient(cardClient()).put(id, value) }
+        val items = ops("settings", needDesk = !has(Feature.METER_API)) { settingsClient(cardClient()).put(id, value) }
         settings.items = items
         rememberLogging(items, null)
         items.firstOrNull { it.id == id }?.let { event("setting ${it.code} set to ${it.text}") }
@@ -210,12 +212,13 @@ suspend fun MeterController.settingsPut(id: Int, value: Int) {
 suspend fun MeterController.diagRead() {
     val n = if (versionNumber?.let { it >= Version(1, 1, 1) } == true) TransferDiagnosis.count else TransferDiagnosis.baseCount
     try {
-        val v = ops("diagnosis") { s ->
+        val stallsWanted = has(Feature.READ_STALL)
+        val (v, stalls) = ops("diagnosis") { s ->
             val out = ArrayList<Int>()
             for (i in 0 until n) out.add(s.statusValue(i))
-            out
+            out to (if (stallsWanted) s.statusValue(TransferDiagnosis.stallIndex) else null)
         }
-        diag = DiagState(v, TransferDiagnosis.explain(v))
+        diag = DiagState(v, TransferDiagnosis.explain(v, stalls))
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {

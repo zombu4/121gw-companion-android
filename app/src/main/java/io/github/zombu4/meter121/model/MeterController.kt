@@ -16,6 +16,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.neverEqualPolicy
 import androidx.compose.runtime.setValue
 import io.github.zombu4.meter121.kit.AnswerQueue
+import io.github.zombu4.meter121.kit.CardClient
+import io.github.zombu4.meter121.kit.CardProtocol
 import io.github.zombu4.meter121.kit.Derived
 import io.github.zombu4.meter121.kit.DerivedValues
 import io.github.zombu4.meter121.kit.Display
@@ -28,10 +30,12 @@ import io.github.zombu4.meter121.kit.LogTrigger
 import io.github.zombu4.meter121.kit.LogTriggerMode
 import io.github.zombu4.meter121.kit.MeterClock
 import io.github.zombu4.meter121.kit.MeterKey
+import io.github.zombu4.meter121.kit.MeterWhere
 import io.github.zombu4.meter121.kit.Reading
 import io.github.zombu4.meter121.kit.Sender
 import io.github.zombu4.meter121.kit.Session
 import io.github.zombu4.meter121.kit.Transfer
+import io.github.zombu4.meter121.kit.TransferError
 import io.github.zombu4.meter121.kit.Version
 import io.github.zombu4.meter121.kit.addingTimeInterval
 import io.github.zombu4.meter121.kit.carefulMTU
@@ -46,9 +50,11 @@ import io.github.zombu4.meter121.service.MeterService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
@@ -249,7 +255,7 @@ class MeterController(val app: Application) {
             if (!connected) return "not connected to a meter"
             if (updateActive) return "a firmware or bootloader update is running"
             if (mode == MeterMode.BOOTLOADER) return "the meter is in its update mode"
-            if (!desk) return "show the SETUP page Ld on the meter first (Bluetooth on, logging off)"
+            if (!desk && !has(Feature.METER_API)) return "show the SETUP page Ld on the meter first (Bluetooth on, logging off)"
             opsBusy?.let { return "the link is busy: $it" }
             return null
         }
@@ -406,6 +412,13 @@ class MeterController(val app: Application) {
             }
             waitFor(VERSION_WAIT) { versionAnswer != null }
             event("version question: " + (versionAnswer?.let { "answer $it" } ?: if (versionEcho != null) "echo only" else "no answer"))
+            if (versionAnswer != null || versionEcho != null) {
+                if (link.link2.locked) {
+                    event("link 2 blocks from an earlier connection: decoded")
+                } else {
+                    link.link2Expected = false             // plain answers: no decoder in front (it holds bytes back)
+                }
+            }
             val v = versionAnswer
             if (v != null) {
                 fwKind = FirmwareKind.FAST
@@ -425,6 +438,7 @@ class MeterController(val app: Application) {
             } else {
                 val b = bootProbe()
                 if (b != null) {
+                    link.link2Expected = false             // the bootloader answers plain
                     setBootloaderMode(b)
                     event("update-mode probe: bootloader $b")
                     releaseCheckNow()
@@ -518,29 +532,99 @@ class MeterController(val app: Application) {
 
     /**
      * Runs `job` with the link to itself: a page Ld sender and the 0x82 answer queue cleared.  Refused when not
-     * connected, during an update, while another operation runs after `wait`, or (needDesk) without page Ld.
+     * connected, during an update, while another operation runs after `wait`, or (needDesk) without page Ld on a
+     * firmware before F-1.33.  From F-1.33 on (meter API) a needDesk job shows page Ld itself (SHOW 39) and afterwards
+     * the page shown before.
      */
     suspend fun <T> ops(what: String, needDesk: Boolean = true, wait: Double = 0.0, job: suspend (Sender) -> T): T {
         if (!connected) throw OpsError("not connected to a meter")
         if (updateActive && what != "update") throw OpsError("a firmware or bootloader update is running")
-        if (needDesk && !desk) throw OpsError("show the SETUP page Ld on the meter first (Bluetooth on, logging off)")
+        val opens = needDesk && has(Feature.METER_API)
+        if (needDesk && !desk && !opens) throw OpsError("show the SETUP page Ld on the meter first (Bluetooth on, logging off)")
         val end = Instant.now().addingTimeInterval(wait)
         while (opsBusy != null) {
             if (!Instant.now().isBefore(end)) throw OpsError("the link is busy: ${opsBusy ?: "another operation"}")
             sleep(0.05)
         }
-        if (needDesk && !desk) throw OpsError("show the SETUP page Ld on the meter first (Bluetooth on, logging off)")
+        if (needDesk && !desk && !opens) throw OpsError("show the SETUP page Ld on the meter first (Bluetooth on, logging off)")
         opsBusy = what
         busyText = what
         val s = Sender { link.send(it) }
         sender = s
         extAnswers.clear()
+        var back: Int? = null
         try {
+            if (needDesk && !desk) back = openLd(s)
             return job(s)
         } finally {
+            back?.let { closeLd(it) }
             sender = null
             opsBusy = null
             busyText = ""
+        }
+    }
+
+    /** The meter's WHERE answer (meter API, F-1.33 on). */
+    suspend fun whereAnswer(c: CardClient): MeterWhere {
+        val (st, _, data) = c.request(CardProtocol.tWhere, timeout = SHOW_WAIT, retries = 2, answer = CardProtocol.answerHead + 5)
+        return (if (st == 0) MeterWhere.of(data) else null)
+            ?: throw OpsError("the meter did not say which page it shows (status $st)")
+    }
+
+    /**
+     * Shows page Ld for an operation (SHOW 39): the page shown before (to show again afterwards), or null when page Ld
+     * was already shown.  Refused with the meter's reason when it cannot show the page.
+     */
+    private suspend fun openLd(s: Sender): Int? {
+        val c = cardClient()
+        val w = whereAnswer(c)
+        if (w.onLd) {
+            desk = true
+            return null
+        }
+        val st = try {
+            c.request(CardProtocol.tShow, byteArrayOf(CardProtocol.itemLd.toByte()), timeout = SHOW_WAIT, retries = 2,
+                      answer = CardProtocol.answerHead).first
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // the answer lost, not the request: the page can be Ld now
+            val now = try { whereAnswer(c) } catch (x: kotlinx.coroutines.CancellationException) { throw x } catch (_: Exception) { null }
+            if (now != null && now.onLd) {
+                desk = true
+                closeLd(w.item)
+            }
+            throw OpsError("the meter did not answer the request to show page Ld (${e.message})")
+        }
+        if (st != 0) throw OpsError("the meter cannot show page Ld now" + (w.refusal?.let { ": $it" } ?: " (status $st)"))
+        val end = Instant.now().addingTimeInterval(LD_OPEN_WAIT)
+        while (Instant.now().isBefore(end)) {
+            if (s.probe(timeout = DESK_PROBE_TIMEOUT)) {
+                desk = true
+                plainOnLd()
+                event("page Ld shown by the app (SHOW, page ${w.item} before)")
+                return w.item
+            }
+        }
+        closeLd(w.item)
+        throw OpsError("the meter did not answer on page Ld after the request to show it")
+    }
+
+    /**
+     * After an operation for which the app showed page Ld: the page shown before again (SHOW item), so the readings
+     * come again; a failure is only noted (the page can still be left with LEAVE or SETUP).
+     */
+    private suspend fun closeLd(item: Int) {
+        if (item == CardProtocol.itemLd) return
+        try {
+            val (st, _, _) = withContext(NonCancellable) {
+                cardClient().request(CardProtocol.tShow, byteArrayOf(item.toByte()), timeout = SHOW_WAIT, retries = 2,
+                                     answer = CardProtocol.answerHead)
+            }
+            event("page $item shown again by the app (SHOW: status $st)")
+            if (st == 0) desk = false
+        } catch (e: Exception) {
+            event("page $item not shown again: ${e.message}")
         }
     }
 
@@ -555,7 +639,10 @@ class MeterController(val app: Application) {
             val was = desk
             val now = ops("page check", needDesk = false) { it.probe(timeout = DESK_PROBE_TIMEOUT) }
             desk = now
-            if (now && !was) event("page Ld shown")
+            if (now && !was) {
+                event("page Ld shown")
+                plainOnLd()
+            }
         } catch (_: OpsError) {
             return
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -565,12 +652,33 @@ class MeterController(val app: Application) {
         }
     }
 
+    /**
+     * Page Ld answered: when the decoder has not locked on link-2 blocks the meter sends plain bytes, so they stop
+     * passing the decoder (it holds bytes back while it hunts).  link2Connect sets link2Expected again.
+     */
+    fun plainOnLd() {
+        if (link.link2Expected && !link.link2.locked && !l2c.on) link.link2Expected = false
+    }
+
+    /**
+     * True when LEAVE is sent: the firmware takes it (F-1.17 on), or its version is not known because the app connected
+     * while page Ld was shown (the version is asked once the page is left): LEAVE is tried then.
+     */
+    val canLeaveLd: Boolean get() = has(Feature.LEAVE_LD) || (desk && version == null && fwKind == FirmwareKind.UNKNOWN)
+
     /** Leave page Ld from the phone (keys do not reach the meter there); F-1.17 on. */
     suspend fun leaveLd() {
-        if (!has(Feature.LEAVE_LD)) {
-            throw OpsError("this firmware (${version ?: "unknown"}) cannot be told to leave the page Ld: press SETUP on the meter")
+        val old = "this firmware (${version ?: "unknown"}) cannot be told to leave the page Ld: press SETUP on the meter"
+        if (!canLeaveLd) throw OpsError(old)
+        try {
+            ops("leave page Ld", needDesk = false, wait = 2.5) {
+                if (!desk) throw OpsError("page Ld is not shown")
+                it.leave()
+            }
+        } catch (e: TransferError) {
+            if (!has(Feature.LEAVE_LD)) throw OpsError(old)     // version not known: a firmware before F-1.17 does not answer
+            throw e
         }
-        ops("leave page Ld", wait = 2.5) { it.leave() }
         event("page Ld left by the app (LEAVE request)")
     }
 
@@ -586,6 +694,32 @@ class MeterController(val app: Application) {
             if (keyEcho?.contentEquals(f) == true) return true
         }
         return false
+    }
+
+    enum class Link2Start { ECHO, BLOCKS }
+
+    /**
+     * Key code 0xA8 (link 2 on): ECHO when the meter echoed it, BLOCKS when link 2 blocks came without the echo, null
+     * when neither.  P7 (2026-12-13, a meter with F-1.40): a second 0xA8 while the meter's link 2 already runs stopped
+     * every transmission of F-1.31 .. F-1.40 until 0xFD (firmware ble/link2.s l2_request).  So 0xA8 is sent again only
+     * when, since the last send, no link 2 block came, the decoder is not locked, and a plain status frame came (the
+     * meter's link 2 is off while it sends those); with nothing at all it is not sent again (the alive check deals
+     * with a silent link).
+     */
+    suspend fun link2Request(): Link2Start? {
+        val f = Frames.keyFrame(0xA8)
+        val first = link.link2.stats.blocks
+        repeat(XDIAG_TRIES) {
+            keyEcho = null
+            val blocks0 = link.link2.stats.blocks
+            val plain0 = link.plainStatus
+            link.send(f)
+            waitFor(XDIAG_WAIT) { keyEcho?.contentEquals(f) == true }
+            if (keyEcho?.contentEquals(f) == true) return Link2Start.ECHO
+            if (link.link2.locked || link.link2.stats.blocks != blocks0) return Link2Start.BLOCKS   // its echo was lost
+            if (link.plainStatus == plain0) return null                                             // no answer at all
+        }
+        return if (link.link2.stats.blocks != first) Link2Start.BLOCKS else null
     }
 
     suspend fun press(key: MeterKey, long: Boolean = false) {
@@ -640,18 +774,25 @@ class MeterController(val app: Application) {
         if (!link2Supported) return
         val idx = paceSaved() ?: PACE_START
         try {
-            val ok = ops("link 2", needDesk = false, wait = 2.5) {
+            val failed = ops("link 2", needDesk = false, wait = 2.5) {
                 if (desk) throw OpsError("page Ld owns the link")
-                if (!keyWithEcho(0xAA + idx)) return@ops false
+                if (!keyWithEcho(0xAA + idx)) return@ops "the pace key"
                 link.link2Expected = true                  // from the 0xA8 echo on the meter sends blocks
-                if (!keyWithEcho(0xA8)) {
-                    link.link2Expected = false
-                    return@ops false
+                when (link2Request()) {
+                    Link2Start.ECHO -> null
+                    Link2Start.BLOCKS -> {
+                        event("link 2: no echo of 0xA8, but blocks arrive: the meter sends link 2")
+                        null
+                    }
+                    null -> {
+                        link.link2Expected = false
+                        event("link 2: no echo of 0xA8 and no blocks")
+                        ""
+                    }
                 }
-                true
             }
-            if (!ok) {
-                event("link 2: no echo after $XDIAG_TRIES tries")
+            if (failed != null) {
+                if (failed.isNotEmpty()) event("link 2: no echo of $failed after $XDIAG_TRIES tries")
                 return
             }
         } catch (e: Exception) {
@@ -706,7 +847,7 @@ class MeterController(val app: Application) {
         try {
             if (s.blocks == w.blocks && statusFrames > w.statusFrames) {
                 val ok = ops("link 2", needDesk = false) {
-                    if (!keyWithEcho(0xAA + l2c.pace)) false else keyWithEcho(0xA8)
+                    if (!keyWithEcho(0xAA + l2c.pace)) false else link2Request() != null
                 }
                 event(if (ok) "link 2 set again (the meter had left it)" else "link 2: the meter did not echo")
                 return
@@ -788,6 +929,13 @@ class MeterController(val app: Application) {
         paceFail("the link stalled")
         aliveAt = Instant.now()
         aliveBytes = link.rxBytes
+        try {                                              // P7: frees a meter with F-1.31 .. F-1.40 stuck after a second 0xA8
+            link.send(Frames.heartbeatOff)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // a dead link: the reconnect goes on
+        }
         link.connect(link.deviceID ?: link.address)
     }
 
@@ -916,6 +1064,8 @@ class MeterController(val app: Application) {
         const val XDIAG_WAIT = 2.0
         const val DESK_STALE = 4.0
         const val DESK_PROBE_TIMEOUT = 1.5
+        const val SHOW_WAIT = 3.0                          // seconds for the answer to WHERE / SHOW (sent twice at most)
+        const val LD_OPEN_WAIT = 5.0                       // seconds for page Ld to answer the status request after SHOW 39
         const val HB_SEND = 5.0
         const val ALIVE_GAP = 8.0
         const val OFFLINE_AFTER = 60.0

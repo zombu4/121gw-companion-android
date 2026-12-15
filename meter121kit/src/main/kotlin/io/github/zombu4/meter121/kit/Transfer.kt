@@ -18,8 +18,9 @@ typealias Deflate = (ByteArray) -> ByteArray?
 /** Sends one packet to the meter. */
 typealias SenderSend = suspend (ByteArray) -> Unit
 
-/** Seconds on a monotonic clock, for the timeouts and round-trip times (Swift reads Date() for these). */
-internal fun nowSeconds(): Double = System.nanoTime() / 1e9
+/** Seconds on a monotonic clock, for the timeouts and round-trip times (Swift reads Date() for these); public for
+ *  the app's link (E1h: the last notification time the card client compares with). */
+fun nowSeconds(): Double = System.nanoTime() / 1e9
 
 object Transfer {
     const val tStart = 1

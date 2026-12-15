@@ -27,6 +27,9 @@ object CardProtocol {
     const val tInfo = 0x14
     const val tFormat = 0x15
     const val tReadZ = 0x1A
+    const val tWhere = 0x1B                                  // meter API on every screen (F-1.33, ble/bfapi.s)
+    const val tShow = 0x1C
+    const val itemLd = 39                                    // set_item of the SETUP page Ld (set/menu.s)
     const val tAnswer = 0x82
     val formatWord: ByteArray = "FORMAT".toByteArray(Charsets.UTF_8)
     const val stOK = 0
@@ -227,6 +230,16 @@ class CardClient(private val send: SenderSend, val answers: AnswerQueue<ByteArra
     private var seq = 0
     @Volatile var cancelled = false                           // set by the page
     @Volatile var blockTime = 0.0                             // link 2: seconds of one block at the pace; 0 without link 2
+    /** E1h (the app's card operations only): (damaged link 2 blocks so far, last notification time on nowSeconds()). */
+    @Volatile var damage: (() -> Pair<Int, Double>)? = null
+
+    /** E1h: since the send a link 2 block was damaged, a notification came after the send (part of the answer
+     *  arrived) and the meter has been quiet Link2Block.quiet since: this send's answer cannot come whole. */
+    private fun damagedAndQuiet(lost0: Int, tSend: Double): Boolean {
+        val d = damage ?: return false
+        val (lost, lastRx) = d()
+        return lost > lost0 && lastRx > tSend && nowSeconds() - lastRx >= Link2Block.quiet
+    }
 
     /** Seconds a request waits at least with link 2 on for an answer of at most [answer] bytes: twice its TEXT blocks
      *  (15 bytes each) at the block pace, plus a second; 0 without link 2. */
@@ -237,25 +250,37 @@ class CardClient(private val send: SenderSend, val answers: AnswerQueue<ByteArra
     }
 
     /** (status, field, data) of the answer; CardError after `retries` sends without one.  [answer]: the most bytes the
-     *  answer can have (GitHub issue 49: a small piece waits for its own blocks with link 2 on, not the largest answer's). */
+     *  answer can have (GitHub issue 49: a small piece waits for its own blocks with link 2 on, not the largest answer's).
+     *  [early] (E1h, only the careful CHUNK and LIST, which are safe to repeat): with [damage] set, the wait of a send
+     *  ends as soon as its answer is known damaged and the meter has been quiet Link2Block.quiet, not at the timeout. */
     suspend fun request(
         type: Int, payload: ByteArray = ByteArray(0), timeout: Double? = null, retries: Int = CardClient.retries,
-        answer: Int = CardProtocol.answerMax,
+        answer: Int = CardProtocol.answerMax, early: Boolean = false,
     ): Triple<Int, Int, ByteArray> {
         val t = maxOf(timeout ?: timeouts[type] ?: 10.0, l2Wait(answer))
+        val watch = early && damage != null
         seq = (seq + 1) and 0xFFFF
         val mySeq = seq
         val pkt = Transfer.packet(type, mySeq, payload)
         for (attempt in 0 until retries) {
             answers.clear()
+            val lost0 = if (watch) damage?.invoke()?.first ?: 0 else 0   // before the send: a loss during the write counts
             send(pkt)
-            val end = nowSeconds() + t
+            val tSend = nowSeconds()
+            val end = tSend + t
             while (nowSeconds() < end) {
                 if (cancelled) throw CardError("cancelled")
-                val f = answers.get(timeout = minOf(0.5, maxOf(0.01, end - nowSeconds())), cancelled = { cancelled })
-                    ?: continue
+                val f = answers.get(timeout = minOf(if (watch) 0.05 else 0.5, maxOf(0.01, end - nowSeconds())),
+                                    cancelled = { cancelled })
+                if (f == null) {
+                    if (watch && damagedAndQuiet(lost0, tSend)) break    // E1h: send again now
+                    continue
+                }
                 val a = CardProtocol.parseAnswer(f)
-                if (a == null || a.seq != mySeq) continue
+                if (a == null || a.seq != mySeq) {
+                    if (watch && answers.isEmpty && damagedAndQuiet(lost0, tSend)) break
+                    continue
+                }
                 return Triple(a.status, a.field, a.data)
             }
             if (cancelled) throw CardError("cancelled")
@@ -341,6 +366,7 @@ class Card(
                 c.request(
                     CardProtocol.tList, CardProtocol.listRequest(start, most = most),
                     timeout = if (rtts.isEmpty()) CardClient.timeouts.getValue(CardProtocol.tList) else carefulWait(), retries = 1,
+                    early = true,
                 )
             } catch (e: Exception) {
                 if (e is CancellationException || c.cancelled) throw e
@@ -454,7 +480,7 @@ class Card(
                 var d = ByteArray(0)
                 try {
                     val r = c.request(CardProtocol.tChunk, CardProtocol.chunkRequest(idx, size = sz), timeout = carefulWait(), retries = 1,
-                                      answer = CardProtocol.answerHead + sz)
+                                      answer = CardProtocol.answerHead + sz, early = true)
                     status = r.first
                     field = r.second
                     d = r.third
@@ -657,5 +683,29 @@ class Card(
         r.copied = todo.size
         r.bytes = total
         return r
+    }
+}
+
+/** The meter API's WHERE answer (F-1.33 on, ble/bfapi.s): dial position, function, SETUP page, edit state and flags. */
+data class MeterWhere(val dial: Int, val mode: Int, val item: Int, val edit: Int, val flags: Int) {
+    /** Flag bit 0: page Ld owns the link. */
+    val onLd: Boolean get() = flags and 1 != 0
+
+    /** Why the meter refuses SHOW in this state (the refusals of ble/bfapi.s api_request), or null. */
+    val refusal: String?
+        get() {
+            for ((bit, text) in listOf(6 to "it restarts for an install", 3 to "it is in calibration mode", 1 to "it is logging",
+                                       2 to "it shows the MEM view", 5 to "it was just switched on (wait 2 s)")) {
+                if (flags shr bit and 1 != 0) return text
+            }
+            return if (edit != 0) "a SETUP page is being changed on it" else null
+        }
+
+    companion object {
+        fun of(data: ByteArray): MeterWhere? {
+            if (data.size < 5) return null
+            val u = data.map { it.toInt() and 0xFF }
+            return MeterWhere(u[0], u[1], u[2], u[3], u[4])
+        }
     }
 }

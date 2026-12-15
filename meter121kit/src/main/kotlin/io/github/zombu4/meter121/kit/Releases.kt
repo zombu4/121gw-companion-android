@@ -49,7 +49,8 @@ object Releases {
             val app = Version.fromTag(tag, "ios-v")
             val fw = if (tag.startsWith("v")) Version.fromTag(tag, "v") else null
             if (bl != null) {
-                out.getValue(Kind.BOOTLOADER).add(Entry(bl, tag, bl.bootloaderText, published))
+                // bl-v0.0.0 would install the mark B-0.00: never offered
+                if (bl != Version(0, 0, 0)) out.getValue(Kind.BOOTLOADER).add(Entry(bl, tag, bl.bootloaderText, published))
             } else if (app != null) {
                 out.getValue(Kind.APP).add(Entry(app, tag, app.toString(), published))
             } else if (fw != null) {

@@ -89,7 +89,7 @@ fun MeterInfoView(openMeterSettings: () -> Unit, openAppSettings: () -> Unit) {
                             leaveError = e.message
                         }
                     }
-                }, enabled = meter.has(Feature.LEAVE_LD))
+                }, enabled = meter.canLeaveLd)
             }
             leaveError?.let { Footnote(it, color = Bench.bad) }
         }
@@ -136,7 +136,7 @@ fun MeterInfoView(openMeterSettings: () -> Unit, openAppSettings: () -> Unit) {
             )
             if (meter.l2c.on) {
                 val s = link.link2.stats
-                ValueRow("Link 2 blocks", "${s.blocks}, ${s.corrected} repaired, ${s.lost} lost")
+                ValueRow("Link 2 blocks", "${s.blocks}, ${s.corrected} repaired, ${s.lost} lost, ${s.partial} partial")
             }
             ValueRow("Notifications", "${link.stats.notifications}")
             ValueRow("Damaged bytes", "${link.reassembler.dropped}")

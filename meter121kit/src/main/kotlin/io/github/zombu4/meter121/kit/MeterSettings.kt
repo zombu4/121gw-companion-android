@@ -305,12 +305,18 @@ object TransferDiagnosis {
 
     fun cardDiag(v: Int): String = "step ${cardStep[v shr 8] ?: (v shr 8).toString()}, FatFs result ${v and 0xFF}"
 
-    fun explain(v: List<Int>): String {
+    /** STATUS 56 (F-1.39): card read stalls ended with CMD12 (firmware sd/diskio.s). */
+    const val stallIndex = 56
+
+    /** `stalls`: STATUS 56 of F-1.39 and newer. */
+    fun explain(v: List<Int>, stalls: Int? = null): String {
         if (v.size < 7) return ""
         val op = v[3] and 0xFF
         val reason = v[3] shr 8
         val why = mapOf(
-            "1/1" to "read: card did not return to the transfer state", "1/2" to "read: SDIO error flag",
+            "1/1" to "read: card did not return to the transfer state (F-1.39 on: the same sector stalled twice)","1/2" to "read: SDIO error flag",
+            "1/4" to "read: card did not return to the transfer state after the CMD12 of a stall",
+            "1/5" to "read: the card refused the read command (error answer to CMD16 / CMD17, F-1.43 on)",
             "1/3" to "read: data end / DMA end not seen in time", "2/1" to "write: card did not return to the transfer state",
             "2/2" to "write: the end-of-write wait ran out of polls (or CMD12 failed)", "2/3" to "write: SDIO error code",
         )
@@ -358,6 +364,7 @@ object TransferDiagnosis {
             val ans = if ((a22 and 0x8000) == 0) "none" else "SD error ${(a22 shr 8) and 0x7F}, ${a22 and 0xFF} block(s) written"
             text += "; last write wait that ran out: $phase after ${v[22]} ticks of 10 ms (the end-wait values above are from that moment); last ACMD22 answer: $ans; ${v[24]} late block(s) confirmed, ${v[25]} block(s) written again"
         }
+        if (stalls != null) text += "; $stalls read stall(s) ended with CMD12 and the sector read again"
         return text
     }
 }
