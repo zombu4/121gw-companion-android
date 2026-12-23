@@ -221,15 +221,17 @@ class CardError(message: String, val status: Int? = null) : Exception(message) {
 data class CardSpace(val free: Long, val total: Long)
 
 /** Stop-and-wait requests of type 0x10.. over `send`; the 0x82 answer frames arrive in `answers`. */
-class CardClient(private val send: SenderSend, val answers: AnswerQueue<ByteArray>) {
+class CardClient(internal val send: SenderSend, val answers: AnswerQueue<ByteArray>) {
     companion object {
         const val retries = 4
         val timeouts = mapOf(0x10 to 15.0, 0x11 to 30.0, 0x1A to 30.0, 0x12 to 5.0, 0x13 to 20.0, 0x14 to 30.0, 0x15 to 180.0)
     }
 
-    private var seq = 0
+    internal var seq = 0
     @Volatile var cancelled = false                           // set by the page
     @Volatile var blockTime = 0.0                             // link 2: seconds of one block at the pace; 0 without link 2
+    /** Bytes received on this connection (Card.chunksAhead). */
+    @Volatile var received: () -> Int = { 0 }
     /** E1h (the app's card operations only): (damaged link 2 blocks so far, last notification time on nowSeconds()). */
     @Volatile var damage: (() -> Pair<Int, Double>)? = null
 
@@ -309,12 +311,18 @@ data class SyncResult(
 
 data class CarefulStats(var pieces: Int = 0, var again: Int = 0, val sizes: MutableMap<Int, Int> = mutableMapOf())
 
-data class PackedStats(var read: Long = 0, var fetched: Long = 0)
+/** plain: READZ windows that never unpacked to their CRC-32 and were read plain (ZF-5). */
+data class PackedStats(var read: Long = 0, var fetched: Long = 0, var plain: Int = 0)
 
+/** [careful]: the old module with its original firmware; [ahead]: the old module with our own firmware (BluetoothModule),
+ *  which loses nothing: chunksAhead, the next piece asked for when [aheadBytes] of the answer before it are here
+ *  (BluetoothModule.aheadBytes). */
 class Card(
     private val c: CardClient,
     private val careful: Boolean = false,
     packed: Boolean? = false,
+    private var ahead: Boolean = false,
+    private val aheadBytes: Int = AHEAD_BYTES,
     private val inflate: Inflate? = null,
 ) {
     companion object {
@@ -331,11 +339,18 @@ class Card(
         const val carefulWaitStart = 2.0
         const val carefulRTTKeep = 8
         const val probeWait = 3.0
+        const val AHEAD_BYTES = 180            // chunksAhead: so much of an answer is here when the next is asked for
+        const val AHEAD_HELD = 1               // the same with our module offering an MTU over 23: it holds a request
+                                               // until the meter has sent its last byte (ble-module src/uart.c)
+        private const val aheadLook = 0.004    // s between two looks at the bytes that came
+        private const val aheadLosses = 5      // so often an early request goes wrong before a card operation stops them
     }
 
     /** true: READZ (F-1.32 on); false: READ; null: not known, the first read asks READZ once. */
     var packed: Boolean? = if (inflate == null) false else packed
         private set
+    private var losses = 0
+    internal var aheadWait = 1.0               // s without an expected answer: the missing pieces one by one
     private var size = carefulStart
     private val rtts = ArrayList<Double>()
     private var most = carefulListMax
@@ -440,8 +455,14 @@ class Card(
         if (careful) return carefulChunks(n)
         val buf = ByteArrayOutputStream()
         val size = CardProtocol.chunk
+        val early = if (ahead) chunksAhead(n) else emptyMap()
         for (idx in 0 until ((n + size - 1) / size)) {
             val want = minOf(size, n - idx * size)
+            val here = early[idx]
+            if (here != null) {
+                buf.write(here)
+                continue
+            }
             var got = false
             for (attempt in 0 until chunkRetries) {
                 val r = try {
@@ -461,6 +482,49 @@ class Card(
             if (!got) throw CardError("chunk $idx did not arrive")
         }
         return buf.toByteArray()
+    }
+
+    /** The staged pieces with our module firmware, each asked for when aheadBytes of the answer before it are here.  The
+     *  meter answers a request at once and drops an answer that finds its queue still holding the one before (121GW
+     *  firmware ble/usart.s ble_tx_queue_put): with AHEAD_BYTES the meter has sent all of the answer by then and only the
+     *  module still holds the rest; with AHEAD_HELD (our module offering an MTU over 23) the module holds the request
+     *  until the meter has sent its last byte.  Ends at the first piece that does not come or is wrong (chunks asks for the missing ones one by one); after
+     *  aheadLosses of them no more pieces are asked for early. */
+    private suspend fun chunksAhead(n: Int): Map<Int, ByteArray> {
+        val size = CardProtocol.chunk
+        val count = (n + size - 1) / size
+        val got = HashMap<Int, ByteArray>()
+        val waiting = HashMap<Int, Int>()
+        var idx = 0
+        c.answers.clear()
+        var base = c.received()                            // bytes from the meter before the answer that comes now
+        var end = nowSeconds() + aheadWait
+        while (got.size < count) {
+            if (c.cancelled) throw CardError("cancelled")
+            if (idx < count && (waiting.isEmpty() || waiting.size == 1 && c.received() - base >= aheadBytes)) {
+                c.seq = (c.seq + 1) and 0xFFFF
+                waiting[c.seq] = idx
+                c.send(Transfer.packet(CardProtocol.tChunk, c.seq, CardProtocol.chunkRequest(idx)))
+                idx += 1
+            }
+            val a = c.answers.get(timeout = aheadLook, look = 2)?.let { CardProtocol.parseAnswer(it) }
+            val at = a?.let { waiting.remove(it.seq) }
+            if (a != null && at != null) {
+                if (a.status == 0 && a.field == at && a.data.size == minOf(size, n - at * size)) {
+                    got[at] = a.data
+                    base += CardProtocol.answerHead + a.data.size
+                    end = nowSeconds() + aheadWait
+                    continue
+                }
+                end = 0.0
+            }
+            if (nowSeconds() >= end) {
+                losses += 1
+                ahead = losses < aheadLosses
+                break
+            }
+        }
+        return got
     }
 
     private suspend fun carefulChunks(n: Int): ByteArray {
@@ -532,11 +596,17 @@ class Card(
         }
     }
 
-    /** Up to `length` (<= window) bytes of the file from `offset`, checked against the CRC-32 the meter gave. */
+    /** Up to `length` (<= window) bytes of the file from `offset`, checked against the CRC-32 the meter gave.  A READZ
+     *  window that does not unpack to its CRC-32 in windowTries stagings is read plain (READ + CHUNK): firmware
+     *  F-1.32 .. F-1.46 built the fixed deflate code of literals 144..255 from 286 lengths instead of 288 (ZF-1). */
     suspend fun readWindow(name: String, offset: Long, length: Int): ByteArray {
         require(length > 0 && length <= window) { "window length 1..$window" }
         if (packed == null) probePacked(name, offset, length)
-        if (packed == true) return readWindowZ(name, offset, length)
+        if (packed == true) {
+            readWindowZ(name, offset, length)?.let { return it }
+            packedStats.plain++
+            if (c.cancelled) throw CardError("cancelled")          // a cancel during the stagings sends no READ
+        }
         for (attempt in 0 until windowTries) {
             val (field, d) = c.ok(CardProtocol.tRead, CardProtocol.readRequest(name, offset, length))
             val (n, crc) = CardProtocol.parseRead(field, d)
@@ -550,7 +620,8 @@ class Card(
         throw CardError("CRC-32 of $name at offset $offset did not match after $windowTries tries")
     }
 
-    private suspend fun readWindowZ(name: String, offset: Long, length: Int): ByteArray {
+    /** The window unpacked and checked, or null when windowTries stagings never matched its CRC-32. */
+    private suspend fun readWindowZ(name: String, offset: Long, length: Int): ByteArray? {
         for (attempt in 0 until windowTries) {
             val (field, d) = c.ok(CardProtocol.tReadZ, CardProtocol.readRequest(name, offset, length))
             val z = CardProtocol.parseReadZ(field, d)
@@ -566,7 +637,7 @@ class Card(
                 }
             }
         }
-        throw CardError("CRC-32 of $name at offset $offset did not match after $windowTries tries")
+        return null
     }
 
     /** Read `size` bytes of the file through `write` in checked windows; progress(done) after each. */

@@ -95,6 +95,7 @@ suspend fun MeterController.buildReport(): String {
     l.add(row("writes", "${st.writes}, ${st.writeErrors} failed; confirmed after median ${ms(LinkStatistics.percentile(st.writeTimes, 0.5))}, max ${ms(st.writeTimes.maxOrNull())}"))
     l.add(row("signal at discovery", st.rssi.takeLast(5).joinToString(", ") { "#${it.connection}: ${it.dbm?.let { d -> "$d dBm" } ?: "?"}" }))
     l.add(row("MTU", (st.mtu?.toString() ?: "unknown") + if (st.mtuSource.isEmpty()) "" else " (${st.mtuSource})"))
+    l.add(row("Bluetooth module", link.module?.text(link.stats.moduleVersion) ?: "not known"))
     l.add(row("status frames", "$statusFrames" + (framesPerSecond?.let { String.format(Locale.US, ", %.1f / s", it) } ?: "")))
     l.add(row("link 2", if (l2c.on) "on, pace ${MeterController.PACE_TICKS[l2c.pace]} ticks; ${link.link2.stats}" else "off"))
     l.add(row("heartbeat", "${hb.sent} sent, ${hb.probes} checks, ${hb.dead} dead links"))

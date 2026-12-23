@@ -312,7 +312,7 @@ private suspend fun MeterController.updateFirmware(pick: InstallPick?) {
             failure = "the meter did not come back with ${p.text}" + missedText(missed), what = "it starts ${p.text}")
         update.message = ""
     } else {
-        val s = Sender { link.send(it) }
+        val s = newSender()
         updateSender = s
         waitLd(s)
         val deflate: ((ByteArray) -> ByteArray?)? = if (has(Feature.PACKED)) Zip::deflate else null
@@ -340,13 +340,17 @@ private suspend fun MeterController.updateBootloader(pick: InstallPick?) {
         first = files.install
         boot = files.image
     }
-    if (bootloader == "EEV") {
+    // F-1.49 and newer write a release's bootloader into the free slot themselves (firmware ble/bft.s bft_install,
+    // 2026-12-23): over the open link at the module's speed, without the bootloader's update mode (B-1.18 and older
+    // listen at 19200 only).  A file of your own (no install file) still goes through update mode.
+    val fwv = versionNumber
+    val viaFirmware = bootloader == "EEV" || (first != null && fwv != null && fwv >= Version(1, 4, 9))
+    if (viaFirmware) {
         val inst = first ?: throw TransferError("a bootloader file of your own is not sent to EEVblog's bootloader")
-        val v = versionNumber
-        if (v == null || v < Version(1, 0, 3)) {
+        if (bootloader == "EEV" && (fwv == null || fwv < Version(1, 0, 3))) {
             throw TransferError("the first bootloader install needs firmware F-1.03 or newer on the meter: update the firmware first")
         }
-        val s = Sender { link.send(it) }
+        val s = newSender()
         updateSender = s
         waitLd(s)
         val deflate: ((ByteArray) -> ByteArray?)? = if (has(Feature.PACKED)) Zip::deflate else null
@@ -458,7 +462,7 @@ private suspend fun MeterController.waitRestart(
  * not come (the caller decides by the meter's report after the restart); other errors are thrown.
  */
 private suspend fun MeterController.bootSend(data: ByteArray, kind: Int, version: Int?, text: String): NoEndAnswer? {
-    val s = Sender { link.send(it) }
+    val s = newSender()                                   // our module firmware: packets sent ahead, as on page Ld
     updateSender = s
     val packed = Version.fromMeterText(bootloader, prefix = 'B')?.let { it >= Version.packedBootloader } ?: false
     val deflate: ((ByteArray) -> ByteArray?)? = if (packed) Zip::deflate else null

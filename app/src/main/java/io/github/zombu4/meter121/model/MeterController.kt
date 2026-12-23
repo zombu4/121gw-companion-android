@@ -38,7 +38,7 @@ import io.github.zombu4.meter121.kit.Transfer
 import io.github.zombu4.meter121.kit.TransferError
 import io.github.zombu4.meter121.kit.Version
 import io.github.zombu4.meter121.kit.addingTimeInterval
-import io.github.zombu4.meter121.kit.carefulMTU
+import io.github.zombu4.meter121.kit.BluetoothModule
 import io.github.zombu4.meter121.kit.instantOfEpochSeconds
 import io.github.zombu4.meter121.kit.timeIntervalSince
 import io.github.zombu4.meter121.kit.timeIntervalSince1970
@@ -239,7 +239,7 @@ class MeterController(val app: Application) {
     val stale: Boolean get() = lastFrameAt?.let { Instant.now().timeIntervalSince(it) > STALE_AFTER } ?: true
 
     /** The old BLE112 module (MTU 23) with firmware that knows careful mode (F-1.19 on). */
-    val carefulWanted: Boolean get() = link.mtu == carefulMTU && has(Feature.CAREFUL)
+    val carefulWanted: Boolean get() = link.module == BluetoothModule.OLD && has(Feature.CAREFUL)
     val link2Supported: Boolean get() = carefulWanted && has(Feature.LINK2)
 
     val link2Note: String?
@@ -528,6 +528,12 @@ class MeterController(val app: Application) {
         }
     }
 
+    /** The sender for page Ld; with our own module firmware several packets are on the way at a time. */
+    internal fun newSender(): Sender {
+        val l = link
+        return Sender(if (l.fastWrite) { p -> l.send(p, confirm = false) } else null) { l.send(it) }
+    }
+
     // MARK: exclusive use of the link (companion _ops)
 
     /**
@@ -549,7 +555,7 @@ class MeterController(val app: Application) {
         if (needDesk && !desk && !opens) throw OpsError("show the SETUP page Ld on the meter first (Bluetooth on, logging off)")
         opsBusy = what
         busyText = what
-        val s = Sender { link.send(it) }
+        val s = newSender()
         sender = s
         extAnswers.clear()
         var back: Int? = null
@@ -771,7 +777,10 @@ class MeterController(val app: Application) {
     }
 
     private suspend fun link2Connect() {
-        if (!link2Supported) return
+        if (!link2Supported) {
+            if (link.module == BluetoothModule.OWN && link.link2.locked) link2End()
+            return
+        }
         val idx = paceSaved() ?: PACE_START
         try {
             val failed = ops("link 2", needDesk = false, wait = 2.5) {
@@ -804,6 +813,27 @@ class MeterController(val app: Application) {
         l2c.clean = 0
         l2c.window = null
         event(fmt("link 2 on: readings in blocks with repair bytes, %.1f blocks a second", blocksPerSecond(idx)))
+    }
+
+    /** The meter still sends link 2 blocks from an earlier connection, but our own module firmware needs none: 0xFD ends
+     *  them (ble/link2.s l2_off) and the readings come plain. */
+    private suspend fun link2End() {
+        try {
+            val ended = ops("link 2 off", needDesk = false, wait = 2.5) {
+                if (desk) return@ops null                  // page Ld takes every byte: 0xFD would not end the blocks
+                val seen = link.plainStatus
+                link.send(Frames.heartbeatOff)
+                waitFor(3.0) { link.plainStatus != seen }
+                link.plainStatus != seen
+            } ?: return
+            if (ended) link.link2Expected = false
+            event(if (ended) "link 2 of an earlier connection ended"
+                  else "link 2 of an earlier connection: no plain reading after 0xFD")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            event("link 2 of an earlier connection not ended: ${e.message}")
+        }
     }
 
     private suspend fun paceChange(newIdx: Int, why: String) {

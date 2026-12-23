@@ -7,6 +7,7 @@ package io.github.zombu4.meter121.model
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import io.github.zombu4.meter121.kit.BluetoothModule
 import io.github.zombu4.meter121.kit.Card
 import io.github.zombu4.meter121.kit.CardClient
 import io.github.zombu4.meter121.kit.CardFile
@@ -71,11 +72,14 @@ val MeterController.packedCard: Boolean?
 fun MeterController.cardClient(): CardClient {
     val c = CardClient({ link.send(it) }, extAnswers)
     c.blockTime = l2BlockTime
+    val l = link
+    c.received = { l.rxBytes }
     return c
 }
 
 private fun MeterController.newCard(c: CardClient): Card =
-    Card(c, careful = smallPieces, packed = packedCard, inflate = Zip::inflate)
+    Card(c, careful = smallPieces, packed = packedCard, ahead = link.module == BluetoothModule.OWN,
+         aheadBytes = BluetoothModule.aheadBytes(link.mtu), inflate = Zip::inflate)
 
 /** Run a card operation in the background of the page: one at a time, its progress and result in `card`. */
 fun MeterController.cardRun(op: String, job: suspend (Card, CardClient) -> Unit) {

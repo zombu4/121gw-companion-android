@@ -93,3 +93,56 @@ enum class Feature {
 
 /** The old Bluegiga BLE112 module negotiates only the minimum ATT MTU (the BGM220S: 247). */
 const val carefulMTU = 23
+
+/** The Bluetooth module of a connection. */
+enum class BluetoothModule(val text: String) {
+    /** BGM220S of the new meter revision. */
+    NEW("BGM220S (new revision)"),
+
+    /** BLE112 of the old revision with its original firmware: careful mode, link 2. */
+    OLD("BLE112 (old revision)"),
+
+    /** BLE112 of the old revision with our own firmware: fast, never careful mode or link 2. */
+    OWN("BLE112 (old revision) with our module firmware");
+
+    /** The module with our firmware's version, as shown: "…, M-1.00"; "…, before M-1.00" for format 1. */
+    fun text(version: String?): String = when {
+        this != OWN || version == null -> text
+        version.isEmpty() -> "$text, before M-1.00"
+        else -> "$text, $version"
+    }
+
+    companion object {
+        /** Only our own firmware of the BLE112 has this service. */
+        const val ownService = "a1210001-5f2e-4b0a-9d61-7c3a86e2f410"
+
+        /** Its state: format, causes, counters, from format 2 the version (ble-module src/att.c load_state). */
+        const val ownState = "a1210002-5f2e-4b0a-9d61-7c3a86e2f410"
+
+        /** The version "M-x.yz" at the end of our module's state (format 2), "" for a module firmware from before the
+         *  version numbers (format 1), null when the state cannot be read (as the companion's link.module_version). */
+        fun moduleVersion(state: ByteArray): String? {
+            if (state.isEmpty()) return null
+            val format = state[0].toInt() and 0xFF
+            if (format == 1) return ""
+            if (format != 2 || state.size < 8) return null
+            val at = 8 + 2 * (state[7].toInt() and 0xFF)
+            if (state.size < at + 6) return null
+            val text = String(state, at, 6, Charsets.US_ASCII)
+            return if (text.startsWith("M-")) text else null
+        }
+
+        /** Bytes of an answer that are here when the next card piece is asked for with our module (Card.chunksAhead): an
+         *  MTU over 23 is offered by our module only at 115200 and only with the hold of a request until the meter is
+         *  quiet (ble-module src/att.c, src/uart.c), so the next piece goes at the first bytes; else Card.AHEAD_BYTES. */
+        fun aheadBytes(mtu: Int?): Int = if ((mtu ?: 0) > carefulMTU) Card.AHEAD_HELD else Card.AHEAD_BYTES
+
+        /** null: the Bluetooth stack gave no MTU. */
+        fun of(mtu: Int?, own: Boolean): BluetoothModule? = when {
+            own -> OWN
+            mtu == null -> null
+            mtu == carefulMTU -> OLD
+            else -> NEW
+        }
+    }
+}

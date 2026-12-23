@@ -27,6 +27,10 @@ class FakeMeter {
     var damageChunk: MutableMap<Int, Int> = mutableMapOf()       // chunk idx -> answers with wrong data
     var loseDeleteAnswer = 0
     var staged = ByteArray(0)
+    var readCount = 0                                 // READ requests
+    val readzAt: MutableMap<Int, Int> = mutableMapOf()           // READZ requests per offset
+    var readzBadAt: Int? = null                       // offset whose packed window never unpacks (ZF-1 firmware fault)
+    var onReadz: ((Int) -> Unit)? = null
     val answers = AnswerQueue<ByteArray>()
     val client = CardClient({ p -> receive(p) }, answers)
 
@@ -58,7 +62,23 @@ class FakeMeter {
                 val off = CardProtocol.le(pl, k, 4).toInt()
                 val len = CardProtocol.le(pl, k + 4, 2).toInt()
                 staged = if (off >= f.size) ByteArray(0) else f.copyOfRange(off, minOf(f.size, off + len))
+                readCount++
                 answer(seq, 0, staged.size, le32(CRC32.checksum(staged)))
+            }
+            CardProtocol.tReadZ -> {
+                val nm = name(pl)
+                val k = 1 + pl[0].u8
+                val f = files.entries.firstOrNull { it.key.lowercase() == nm.lowercase() }?.value
+                    ?: return answer(seq, 0x20)
+                val off = CardProtocol.le(pl, k, 4).toInt()
+                val len = CardProtocol.le(pl, k + 4, 2).toInt()
+                val raw = if (off >= f.size) ByteArray(0) else f.copyOfRange(off, minOf(f.size, off + len))
+                readzAt[off] = (readzAt[off] ?: 0) + 1
+                val bad = off == readzBadAt && raw.size >= 2
+                staged = if (bad) bytesOf(0xFF) else raw          // method 1, one byte: the test's inflate refuses it
+                onReadz?.invoke(off)
+                answer(seq, 0, raw.size, le32(CRC32.checksum(raw)) +
+                    bytesOf(staged.size and 0xFF, staged.size shr 8, if (bad) 1 else 0))
             }
             CardProtocol.tChunk -> {
                 val idx = pl[0].u8 or (pl[1].u8 shl 8)
@@ -117,6 +137,46 @@ class CardTests {
     }
 
     private fun tempDir(): File = Files.createTempDirectory("meter121kit-test").resolve("sub").toFile()
+
+    /** ZF-5: a packed window that never unpacks (F-1.32 .. F-1.46 fixed-code fault) is read plain. */
+    @Test
+    fun testWindowThatNeverUnpacksIsReadPlain() {
+        runBlocking {
+            val m = fake()
+            m.readzBadAt = 8192
+            m.client.blockTime = 0.0
+            val card = Card(m.client, packed = true, inflate = { _, _ -> null })
+            val dir = tempDir()
+            try {
+                val url = card.download("LOG0001.CSV", dir, size = 20000L)
+                assertContentEquals(m.files["LOG0001.CSV"], url.readBytes())
+                assertEquals(Card.windowTries, m.readzAt[8192])
+                assertEquals(1, m.readCount)
+                assertEquals(1, card.packedStats.plain)
+            } finally {
+                dir.parentFile.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun testCancelDuringThePackedTriesReadsNothingPlain() {
+        runBlocking {
+            val m = fake()
+            m.readzBadAt = 8192
+            m.client.blockTime = 0.0
+            m.onReadz = { off -> if (off == 8192) m.client.cancelled = true }
+            val card = Card(m.client, packed = true, inflate = { _, _ -> null })
+            val dir = tempDir()
+            try {
+                val e = assertFailsWith<CardError> { card.download("LOG0001.CSV", dir, size = 20000L) }
+                assertEquals("cancelled", e.message)
+                assertEquals(0, m.readCount)
+            } finally {
+                dir.parentFile.deleteRecursively()
+            }
+        }
+    }
 
     @Test
     fun testListPagesAndInfo() {

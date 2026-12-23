@@ -87,15 +87,67 @@ object Transfer {
         return hlit <= 286 && hdist <= 30
     }
 
-    /** The packed stream: per piece raw length u16, packed length u16 (0x8000 | raw length: the raw bytes follow). */
-    fun packStream(data: ByteArray, deflate: Deflate?, piece: Int = Transfer.piece): ByteArray {
+    /** With our module firmware: packets on the way at a time.  The meter handles one, two more (480 bytes) fit its ring
+     *  (bft.s BFT_RING_LEN 512). */
+    const val aheadPackets = 3
+    /** Update mode with our module firmware: packets on the way.  The bootloader handles one, three more (720 bytes) fit
+     *  its ring (bl_ble.s RING_LEN 1024). */
+    const val bootAheadPackets = 4
+    const val aheadLosses = 5                             // breaks in one transfer until the rest goes one at a time
+    const val aheadWait = 1.0                             // s without an answer
+    const val aheadSettle = 0.3                           // s for packets on the way to be answered or dropped
+
+    /** Bytes the meter collects before a card write (bft.s BFT_STAGE_LEN, _ZBUF_OFF). */
+    private const val stage = 8192
+    private const val stagePacked = 6144
+
+    /** One final deflate block with the dynamic code for [piece] bytes 0xFF (companion transfer.py _blank_block): packers
+     *  write such a piece with the fixed code, which the meter does not unpack, so empty areas would go out raw. */
+    private val blankBlock = bytesOf(0xED, 0xC1, 0x81, 0x00, 0x00, 0x00, 0x00, 0x80, 0x20, 0x7F, 0xEA, 0x07, 0xF9, 0x62, 0xDB,
+                                     0xB6, 0xE5, 0x08)
+
+    /** The numbers of the DATA packets that make the meter write to the card before it answers (bft.s .Lpk_data,
+     *  bft_zdata): it hears nothing meanwhile, so no packet may follow them before their answer. */
+    internal fun cardWrites(stream: ByteArray, size: Int, packed: Boolean): Set<Int> {
+        val out = HashSet<Int>()
+        var staged = 0
+        if (!packed) {
+            for ((n, at) in (0 until stream.size step maxPayload).withIndex()) {
+                staged += minOf(maxPayload, stream.size - at)
+                if (staged > stage - maxPayload || at + maxPayload >= size) {
+                    out.add(n)
+                    staged = 0
+                }
+            }
+            return out
+        }
+        var received = 0
+        var at = 0
+        while (at + 4 <= stream.size) {
+            val raw = stream[at].u8 or (stream[at + 1].u8 shl 8)
+            at += 4 + ((stream[at + 2].u8 or (stream[at + 3].u8 shl 8)) and rawPiece.inv())
+            received += raw
+            if (staged + raw > stagePacked || received == size) {
+                out.add((at - 1) / maxPayload)            // the packet with the last byte of the piece
+                staged = 0
+            }
+            staged += raw
+        }
+        return out
+    }
+
+    /** The packed stream: per piece raw length u16, packed length u16 (0x8000 | raw length: the raw bytes follow).
+     *  [blank]: pieces of 0xFF packed too (only with our module firmware). */
+    fun packStream(data: ByteArray, deflate: Deflate?, piece: Int = Transfer.piece, blank: Boolean = false): ByteArray {
         var out = ByteArray(0)
         var p = 0
         while (p < data.size) {
             val raw = data.copyOfRange(p, minOf(p + piece, data.size))
             fun u16(v: Int): ByteArray = bytesOf(v and 0xFF, v shr 8)
             val blk = deflate?.invoke(raw)
-            out += if (blk != null && meterTakes(blk) && blk.size < raw.size) {
+            out += if (blank && raw.size == Transfer.piece && raw.all { it == 0xFF.toByte() }) {
+                u16(raw.size) + u16(blankBlock.size) + blankBlock
+            } else if (blk != null && meterTakes(blk) && blk.size < raw.size) {
                 u16(raw.size) + u16(blk.size) + blk
             } else {
                 u16(raw.size) + u16(rawPiece or raw.size) + raw
@@ -146,14 +198,15 @@ class AnswerQueue<T : Any> {
 
     internal fun take(): T? = synchronized(lock) { if (items.isEmpty()) null else items.removeFirst() }
 
-    /** The next item, waiting up to `timeout` seconds (null after that, or when `cancelled` says so or the coroutine is cancelled). */
-    suspend fun get(timeout: Double, cancelled: () -> Boolean = { false }): T? {
+    /** The next item, waiting up to `timeout` seconds (null after that, or when `cancelled` says so or the coroutine is
+     *  cancelled); [look]: milliseconds between two looks. */
+    suspend fun get(timeout: Double, look: Long = 10, cancelled: () -> Boolean = { false }): T? {
         val end = nowSeconds() + timeout
         while (true) {
             val x = take()
             if (x != null) return x
             if (nowSeconds() >= end || cancelled() || !currentCoroutineContext().isActive) return null
-            delay(10)
+            delay(look)
         }
     }
 }
@@ -200,8 +253,12 @@ class Locked<T>(initial: T) {
 /**
  * Runs page Ld requests and transfers over `send`, with the 0x81 answers put into `answers`.  Progress,
  * statistics and the cancel flag are behind locks: the page reads them while the transfer runs.
+ * [sendAhead], only with our own Bluetooth module firmware (BluetoothModule.OWN): sends without waiting for a
+ * confirmation, so several packets are on the way at a time.
  */
-class Sender(private val send: SenderSend) {
+class Sender(private val sendAhead: SenderSend?, private val send: SenderSend) {
+    constructor(send: SenderSend) : this(null, send)
+
     val answers = AnswerQueue<Transfer.Answer>()
     private val doneLock = Locked(0)
     private val totalLock = Locked(0)
@@ -221,6 +278,8 @@ class Sender(private val send: SenderSend) {
     @Volatile var timeoutData = Transfer.timeoutData
     @Volatile var timeoutEnd = Transfer.timeoutEnd
     @Volatile var timeoutStart = Transfer.timeoutStart
+    internal var aheadWait = Transfer.aheadWait
+    internal var aheadSettle = Transfer.aheadSettle
 
     private fun mutate(f: TransferStats.() -> Unit) {
         synchronized(statsLock) { statsValue.f() }
@@ -311,12 +370,56 @@ class Sender(private val send: SenderSend) {
     }
 
     /**
+     * The DATA packets from [first] on with up to Transfer.aheadPackets on the way (our module firmware: it loses nothing
+     * and confirms no single write); [slow]: Transfer.cardWrites.  Returns the number of the first packet the meter has
+     * not confirmed: all of them, or at the first missing, damaged or refused one.
+     */
+    private suspend fun runAhead(pkts: List<ByteArray>, first: Int, slow: Set<Int>, go: SenderSend): Int {
+        answers.clear()
+        var acked = first
+        var sent = first
+        while (acked < pkts.size) {
+            while (sent < pkts.size && sent - acked < Transfer.aheadPackets && (acked until sent).none { it in slow }) {
+                go(pkts[sent])
+                mutate { sends += 1 }
+                sent += 1
+            }
+            val wait = if ((acked until sent).any { it in slow }) timeoutData else aheadWait
+            val t = nowSeconds()
+            val a = answers.get(timeout = wait, look = 2, cancelled = { cancelled })
+            if (cancelled) throw TransferError("cancelled")
+            if (a == null) {
+                mutate {
+                    timeouts += 1
+                    waited += wait
+                }
+                break
+            }
+            val took = nowSeconds() - t
+            mutate { slowest = maxOf(slowest, took) }
+            if (a.status == 1 || a.status == 2) {
+                mutate { if (a.status == 1) crcWrong += 1 else resync += 1 }
+                break
+            }
+            if (a.status != 0) throw TransferError("packet ${a.seq}: ${Transfer.text(Transfer.statusText, a.status)}")
+            if (a.seq in acked until sent) {               // the meter takes them in order only: an answer confirms the
+                acked = a.seq + 1                          // ones before it too
+                done = minOf(total, acked * Transfer.maxPayload)
+            } else {
+                mutate { stray += 1 }
+            }
+        }
+        if (acked < pkts.size) delay((aheadSettle * 1000).toLong())
+        return acked
+    }
+
+    /**
      * Send `data` as EEVBlog.bin, or with kind 1 as the first-install file of the two-part bootloader; `deflate`
      * given (F-1.32 on): as the packed stream.  Returns the card sessions the meter had to repeat.
      */
     suspend fun run(data: ByteArray, kind: Int? = null, deflate: Deflate? = null): Int {
         val packed = deflate != null
-        val stream = if (packed) Transfer.packStream(data, deflate) else data
+        val stream = if (packed) Transfer.packStream(data, deflate, blank = sendAhead != null) else data
         val pkts = Transfer.dataPackets(stream)
         total = stream.size
         done = 0
@@ -340,7 +443,14 @@ class Sender(private val send: SenderSend) {
             mutate { startAnswered = answeredAfter }
             if (status != 0) throw TransferError("START: ${Transfer.text(Transfer.statusText, status)}")
             var n = 0
+            var losses = 0
+            val slow = if (sendAhead == null) emptySet() else Transfer.cardWrites(stream, data.size, packed)
             while (n < pkts.size) {
+                if (sendAhead != null && losses < Transfer.aheadLosses) {
+                    n = runAhead(pkts, n, slow, sendAhead)
+                    if (n == pkts.size) break
+                    losses += 1                            // the packet it stopped at, by itself, then ahead again
+                }
                 val (s, next) = ask(pkts[n], n, timeoutData)
                 if (s == 2) {
                     mutate { resync += 1 }
@@ -377,7 +487,8 @@ class Sender(private val send: SenderSend) {
     }
 
     /**
-     * The bootloader's update protocol: START (erase, then answer), DATA with two packets in flight, END (the meter
+     * The bootloader's update protocol: START (erase, then answer), DATA with two packets in flight (with our module
+     * firmware, [sendAhead] given: Transfer.bootAheadPackets, sent without confirmation), END (the meter
      * checks the flash and restarts half a second after its answer).  The DATA wait follows the answer times seen
      * as TCP's does (RFC 6298), Karn's rule for packets sent again.
      */
@@ -410,14 +521,16 @@ class Sender(private val send: SenderSend) {
             var rttvar = 0.0
             var rto = timeoutData
             var resent = 0
+            val window = if (sendAhead != null) Transfer.bootAheadPackets else 2
+            val put = sendAhead ?: send
             while (acked < pkts.size) {
                 answers.clear()
                 var nextSend = acked
                 var inflight = 0
                 var stalled = false
                 while (acked < pkts.size && !stalled) {
-                    while (inflight < 2 && nextSend < pkts.size) {
-                        send(pkts[nextSend])
+                    while (inflight < window && nextSend < pkts.size) {
+                        put(pkts[nextSend])
                         mutate { sends += 1 }
                         nextSend += 1
                         inflight += 1

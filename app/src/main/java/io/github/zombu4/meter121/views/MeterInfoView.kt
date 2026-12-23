@@ -26,7 +26,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.zombu4.meter121.kit.Feature
-import io.github.zombu4.meter121.kit.carefulMTU
 import io.github.zombu4.meter121.model.AppInfo
 import io.github.zombu4.meter121.model.FirmwareKind
 import io.github.zombu4.meter121.model.MeterController
@@ -127,7 +126,8 @@ fun MeterInfoView(openMeterSettings: () -> Unit, openAppSettings: () -> Unit) {
         Caption("Link")
         Column {
             ValueRow("Meter", link.deviceName ?: "—")
-            ValueRow("MTU", link.mtu?.let { "$it" + if (it == carefulMTU) " (old BLE112 module)" else "" } ?: "—")
+            ValueRow("MTU", link.mtu?.toString() ?: "—")
+            ValueRow("Bluetooth module", link.module?.text(link.stats.moduleVersion) ?: "—")
             ValueRow("Readings", meter.framesPerSecond?.let { String.format(Locale.US, "%.1f / s", it) } ?: "—")
             ValueRow(
                 "Link 2",
