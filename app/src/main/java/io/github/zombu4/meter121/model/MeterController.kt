@@ -3,8 +3,8 @@
 // recording.  All on the main thread; background loops are coroutines that look once a second, as the companion's
 // threads do.  Every observable field is Compose state, so a page that reads it redraws when it changes.
 //
-// The page Ld operations (card, settings, diagnosis) are in MeterControllerDesk.kt, the firmware and bootloader updates
-// in MeterControllerUpdate.kt and the diagnosis report in Report.kt, as extensions of this class.
+// The page Ld operations (card, settings, diagnosis) are in MeterControllerDesk.kt, the steps of the Module page in
+// MeterControllerModule.kt, the firmware and bootloader updates in MeterControllerUpdate.kt and the diagnosis report in Report.kt, as extensions of this class.
 
 package io.github.zombu4.meter121.model
 
@@ -176,6 +176,8 @@ class MeterController(val app: Application) {
     var diag by mutableStateOf(DiagState())             // the transfer diagnosis
     var cardCancel: (() -> Unit)? = null
     val update = UpdateState()                          // firmware and bootloader updates (MeterControllerUpdate.kt)
+    val modulePage = ModuleState()                      // our module firmware (MeterControllerModule.kt)
+    var followSeen = false                              // FB 01 FA, the answer to key code 0xBD, came
     var updateSender: Sender? = null
     var updateCancelled = false
     var lastReleaseCheck: Instant = Instant.EPOCH
@@ -206,7 +208,7 @@ class MeterController(val app: Application) {
     private var aliveAt: Instant = Instant.EPOCH
     private var aliveBytes = -1
     private var lostSince: Instant? = null
-    private var hbQuiet = false
+    internal var hbQuiet = false                        // no heartbeat bytes
     var updateActive = false                            // a firmware or bootloader update owns the link (stage 3)
     private var serviceText = ""
     private var serviceMic = false
@@ -255,6 +257,7 @@ class MeterController(val app: Application) {
             if (!connected) return "not connected to a meter"
             if (updateActive) return "a firmware or bootloader update is running"
             if (mode == MeterMode.BOOTLOADER) return "the meter is in its update mode"
+            if (modulePage.busy) return "a module step is running: ${modulePage.op}"
             if (!desk && !has(Feature.METER_API)) return "show the SETUP page Ld on the meter first (Bluetooth on, logging off)"
             opsBusy?.let { return "the link is busy: $it" }
             return null
@@ -307,6 +310,7 @@ class MeterController(val app: Application) {
         stFirst = null
         framesPerSecond = null
         if (s == LinkState.CONNECTED) {
+            modulePage.connectionNew(link.deviceID)
             fwKind = FirmwareKind.UNKNOWN
             version = null
             mode = MeterMode.UNKNOWN
@@ -324,11 +328,13 @@ class MeterController(val app: Application) {
 
     /** Tells the foreground service what the process is doing: it runs while the link is wanted or a recording runs. */
     fun syncService() {
-        val wanted = link.want || recording || recordingClosing || updateActive
+        // a module speed change stays away from the meter for a while: the process has to stay
+        val wanted = link.want || recording || recordingClosing || updateActive || modulePage.busy
         val text = when {
             recording -> "Recording: $recordingRows readings" + if (link.state == LinkState.CONNECTED) "" else " (meter not connected)"
             link.state == LinkState.CONNECTED -> (link.deviceName ?: "121GW") + (version?.let { " · $it" } ?: "") + " connected"
             link.want -> link.detail.ifEmpty { link.state.rawValue }
+            modulePage.busy -> "module ${modulePage.op} running"
             else -> "not connected"
         }
         if (wanted == MeterService.running && text == serviceText && voiceListening == serviceMic) return
@@ -368,6 +374,7 @@ class MeterController(val app: Application) {
                 if (f.bytes.contentEquals(Frames.versionRequest)) versionEcho = t
             }
             FrameKind.CLOCK_ECHO -> clockEcho = f.bytes
+            FrameKind.FOLLOW -> followSeen = true
             FrameKind.BFT -> {
                 if ((f.bytes[2].toInt() and 0xFF) == 0x82) {
                     extAnswers.put(f.bytes)

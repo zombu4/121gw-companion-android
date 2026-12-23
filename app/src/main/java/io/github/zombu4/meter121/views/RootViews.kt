@@ -122,7 +122,8 @@ fun RootView(meter: MeterController, actions: AppActions, overlay: @Composable (
                 Box(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = 12.dp, vertical = 8.dp)) {
                     TabBar(tab) { tab = it }
                 }
-                if (meter.offline && meter.prefs.offlineWindow) {
+                // a module step keeps the module off the air for a while: no offline window over its page then
+                if (meter.offline && meter.prefs.offlineWindow && !meter.modulePage.busy) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { OfflineOverlay() }
                 }
             }
@@ -168,18 +169,28 @@ private fun TabBar(selected: Int, onSelect: (Int) -> Unit) {
     }
 }
 
-/** The Meter tab: a navigation stack of the Meter page, the Meter settings and the App settings. */
+/** The Meter tab: a navigation stack of the Meter page, the Meter settings, the Module page and the App settings. */
 @Composable
 private fun MeterTab() {
     var route by rememberSaveable { mutableStateOf("info") }
+    val meter = LocalMeter.current
+    // the Module page is for our module firmware only: left when a meter with another module is connected
+    if (route == "module" && meter.connected && !moduleShown(meter)) route = "info"
     BackHandler(enabled = route != "info") { route = "info" }
     when (route) {
         "meterSettings" -> Column(Modifier.fillMaxSize().background(bench().background)) {
             NavBar("Back", null, onBack = { route = "info" })
             Box(Modifier.weight(1f)) { MeterSettingsView() }
         }
+        "module" -> Column(Modifier.fillMaxSize().background(bench().background)) {
+            NavBar("Back", null, onBack = { route = "info" })
+            Box(Modifier.weight(1f)) { ModuleView() }
+        }
         "appSettings" -> SettingsView(onBack = { route = "info" })
-        else -> MeterInfoView(openMeterSettings = { route = "meterSettings" }, openAppSettings = { route = "appSettings" })
+        else -> MeterInfoView(
+            openMeterSettings = { route = "meterSettings" }, openAppSettings = { route = "appSettings" },
+            openModule = { route = "module" },
+        )
     }
 }
 

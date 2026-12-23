@@ -6,6 +6,9 @@
 // posted to it; the data rate is at most a few thousand bytes a second), so the controller reads and calls it without
 // locks.
 //
+// Our module firmware has a second service: its state and settings characteristics are read and written here (readOwn,
+// writeOwn), in the same queue as the meter's bytes, because Android runs one GATT operation at a time.
+//
 // States: idle, scanning, connecting, connected, lost (the meter went away, e.g. auto power-off; the link searches again
 // by itself while `want` is set).  The meter accepts one connection at a time: no other Bluetooth app may hold it.
 //
@@ -57,6 +60,7 @@ import io.github.zombu4.meter121.kit.Frame
 import io.github.zombu4.meter121.kit.FrameKind
 import io.github.zombu4.meter121.kit.Link2Block
 import io.github.zombu4.meter121.kit.Link2Decoder
+import io.github.zombu4.meter121.kit.Module
 import io.github.zombu4.meter121.kit.Reassembler
 import io.github.zombu4.meter121.kit.addingTimeInterval
 import io.github.zombu4.meter121.kit.nowSeconds
@@ -122,6 +126,8 @@ sealed class LinkError(message: String) : Exception(message) {
     class WriteFailed(why: String) : LinkError("write failed: $why")
     object Timeout : LinkError("the write was not confirmed in time")
     object Cancelled : LinkError("the write was cancelled (the connection went away)")
+    /** A read or write of a characteristic of our module's service that the module answered with an ATT error. */
+    class AttRefused(val code: Int) : LinkError(String.format(java.util.Locale.ROOT, "refused with ATT error 0x%02X", code))
 }
 
 @SuppressLint("MissingPermission")   // every call is guarded by hasPermissions()
@@ -216,11 +222,19 @@ class MeterLink(private val context: Context) {
 
     // one write at a time; each bounded by WRITE_WAIT.  A packet is cut into writes of at most the ATT payload: `offset` is
     // how much of it was handed to the stack, `final` marks the write that carries its last byte.
-    private class QueuedWrite(val data: ByteArray, var offset: Int, val confirm: Boolean, val done: CompletableDeferred<Unit>)
+    // [own]: a characteristic of our module's service (read or written whole), null = bytes for the meter; [value]: what
+    // a read of it returned
+    private class QueuedWrite(
+        val data: ByteArray, var offset: Int, val confirm: Boolean, val done: CompletableDeferred<Unit>,
+        val own: UUID? = null, val read: Boolean = false,
+    ) {
+        var value = ByteArray(0)
+    }
     private class PendingWrite(
         val data: ByteArray, val started: Instant, val done: CompletableDeferred<Unit>, val final: Boolean, val paced: Boolean,
-        val fast: Boolean,
+        val fast: Boolean, val own: QueuedWrite? = null,
     )
+    private var staleRead = false                       // the unconfirmed operation that timed out was a read
     private val writeQueue = ArrayDeque<QueuedWrite>()
     private var inFlight: PendingWrite? = null
     private var writeTimer: Job? = null
@@ -275,6 +289,25 @@ class MeterLink(private val context: Context) {
         writeQueue.addLast(QueuedWrite(bytes.copyOf(), 0, confirm, done))
         pumpWrites()
         done.await()
+    }
+
+    /** Read a characteristic of our module firmware's own service; throws when not connected, when the module has no
+     *  such characteristic, when it refuses (LinkError.AttRefused) or does not answer in time. */
+    suspend fun readOwn(uuid: UUID): ByteArray = ownRequest(uuid, ByteArray(0), read = true)
+
+    /** Write a characteristic of our module's own service with response (the module answers an ATT error for a value it
+     *  refuses: LinkError.AttRefused).  A value longer than one write goes as a long write of the Bluetooth stack. */
+    suspend fun writeOwn(uuid: UUID, data: ByteArray) {
+        ownRequest(uuid, data, read = false)
+    }
+
+    private suspend fun ownRequest(uuid: UUID, data: ByteArray, read: Boolean): ByteArray = withContext(Dispatchers.Main.immediate) {
+        if (state != LinkState.CONNECTED || gatt == null) throw LinkError.NotConnected
+        val item = QueuedWrite(data.copyOf(), 0, true, CompletableDeferred(), uuid, read)
+        writeQueue.addLast(item)
+        pumpWrites()
+        item.done.await()
+        item.value
     }
 
     fun damaged(): List<Pair<Int, ByteArray>> = reassembler.damaged()
@@ -424,6 +457,7 @@ class MeterLink(private val context: Context) {
         reconnect?.cancel()
         staleTimer?.cancel()
         staleWrites = 0
+        staleRead = false
         val g = gatt
         val subscribed = gattConnected
         gatt = null
@@ -625,6 +659,7 @@ class MeterLink(private val context: Context) {
         mtuDelay?.cancel()
         staleTimer?.cancel()
         staleWrites = 0
+        staleRead = false
         gatt = null
         dataChar = null
         gattConnected = false
@@ -809,7 +844,25 @@ class MeterLink(private val context: Context) {
     private var stateReadToken = 0
 
     private fun stateRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
-        if (g !== gatt || c.uuid != OWN_STATE || !stateReading) return
+        if (g !== gatt) return
+        val w = inFlight
+        val own = w?.own
+        if (own != null && own.read && own.own == c.uuid) {
+            gattLog.add("read of ${c.uuid}: status ${GattLog.statusName(status)}, ${value.size} bytes")
+            if (status == BluetoothGatt.GATT_SUCCESS) own.value = value
+            finishWrite(if (status == BluetoothGatt.GATT_SUCCESS) null else LinkError.AttRefused(status))
+            return
+        }
+        if (w == null && staleRead) {
+            staleRead = false
+            if (staleWrites > 0) {
+                staleWrites -= 1
+                if (staleWrites == 0) staleTimer?.cancel()
+                gattLog.add("that was the late answer of a read that had timed out")
+            }
+            return
+        }
+        if (c.uuid != OWN_STATE || !stateReading) return
         stateReading = false
         if (status == BluetoothGatt.GATT_SUCCESS) stats.moduleVersion = BluetoothModule.moduleVersion(value)
         gattLog.add("module state read: status ${GattLog.statusName(status)}, version ${stats.moduleVersion ?: "not known"}")
@@ -848,7 +901,12 @@ class MeterLink(private val context: Context) {
             return
         }
         if (w.paced) return                                  // a write paced by time (API 31, 32): its callback, if any, is not awaited
-        finishWrite(if (status == BluetoothGatt.GATT_SUCCESS) null else LinkError.WriteFailed("Bluetooth status $status"))
+        if (w.own?.read == true) return                      // a write callback while a read waits: not its answer
+        finishWrite(
+            if (status == BluetoothGatt.GATT_SUCCESS) null
+            else if (w.own != null) LinkError.AttRefused(status)
+            else LinkError.WriteFailed("Bluetooth status $status"),
+        )
     }
 
     // MARK: receive
@@ -939,6 +997,10 @@ class MeterLink(private val context: Context) {
             return
         }
         val item = writeQueue.first()
+        if (item.own != null) {
+            startOwn(g, item)
+            return
+        }
         if (item.data.isEmpty()) {
             writeQueue.removeFirst()
             item.done.complete(Unit)
@@ -993,6 +1055,38 @@ class MeterLink(private val context: Context) {
         writeTimer = if (paced) after(NO_RESPONSE_GAP) { finishWrite(null) } else after(WRITE_WAIT) { finishWrite(LinkError.Timeout) }
     }
 
+    /** The read or write of our module's characteristic at the head of the queue. */
+    private fun startOwn(g: BluetoothGatt, item: QueuedWrite) {
+        writeQueue.removeFirst()
+        val uuid = item.own ?: return
+        val c = g.getService(OWN_SERVICE)?.getCharacteristic(uuid)
+        if (c == null) {
+            rejectWrite(item.done, LinkError.WriteFailed("the module has no characteristic $uuid of our module firmware"))
+            pumpWrites()
+            return
+        }
+        inFlight = PendingWrite(item.data, Instant.now(), item.done, final = true, paced = false, fast = false, own = item)
+        val started: Boolean = if (item.read) {
+            g.readCharacteristic(c)
+        } else if (Build.VERSION.SDK_INT >= 33) {
+            g.writeCharacteristic(c, item.data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
+        } else {
+            @Suppress("DEPRECATION") val sent = run {
+                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                c.value = item.data
+                g.writeCharacteristic(c)
+            }
+            sent
+        }
+        gattLog.add((if (item.read) "readCharacteristic" else "writeCharacteristic (${item.data.size} bytes)") + " $uuid: " +
+            if (started) "started" else "refused by the stack")
+        if (!started) {
+            finishWrite(LinkError.WriteFailed("the Bluetooth stack refused the request"))
+            return
+        }
+        writeTimer = after(WRITE_WAIT) { finishWrite(LinkError.Timeout) }
+    }
+
     /** True while a write that was not confirmed in time need not cost the connection (see finishWrite). */
     private fun keepLinkAfterTimeout(): Boolean =
         SystemClock.elapsedRealtime() - connectedAt < FIRST_WINDOW_MS || (linkWrites == 0 && gattLog.notifications > 0)
@@ -1012,6 +1106,7 @@ class MeterLink(private val context: Context) {
                     // the receiving side works, so the link stays; the confirmation may still come (characteristicWritten
                     // recognises it), and until it does no new write is started
                     staleWrites += 1
+                    if (w.own?.read == true) staleRead = true
                     gattLog.add("write not confirmed within ${WRITE_WAIT.toInt()} s; the link is kept (${gattLog.notifications} notifications, $linkWrites writes confirmed)")
                     staleTimer?.cancel()
                     staleTimer = after(STALE_WAIT) {
@@ -1031,6 +1126,8 @@ class MeterLink(private val context: Context) {
                 gattDisconnect(g, "a write was not confirmed in time")
                 return
             }
+        } else if (w.own != null) {
+            w.done.complete(Unit)                            // not a write to the meter: not counted
         } else {
             stats.writes += 1
             linkWrites += 1
@@ -1072,6 +1169,7 @@ class MeterLink(private val context: Context) {
         val CHARACTERISTIC: UUID = UUID.fromString("e7add780-b042-4876-aae1-112855353cc1")
         val OWN_SERVICE: UUID = UUID.fromString(BluetoothModule.ownService)
         val OWN_STATE: UUID = UUID.fromString(BluetoothModule.ownState)
+        val OWN_SETTINGS: UUID = UUID.fromString(Module.ownSettings)
         const val STATE_READ_WAIT = 2000L                // ms for our module's state at connect (shown only)
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         const val SCAN_SECONDS = 6.0

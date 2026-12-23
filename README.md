@@ -27,6 +27,7 @@ works for you at https://github.com/zombu4/121GW-Open-Firmware/issues.
 | Log | CSV recording (comma or semicolon format) with a trigger: every reading, every interval, on change, on a limit verdict change or on voice; voice notes recognised on the phone only, in a `note` column of the reading's row; the recordings to share or delete |
 | Card | the meter's SD card on the page Ld-bt (from F-1.33 the app shows that page itself for each operation and the page before again afterwards; the meter settings then work on any screen): list, download (CRC-32 checked), delete, free space, sync to a folder, format |
 | Meter | firmware and bootloader versions, the update notice, every published release to install, a `.bin` file of your own, the clock (NTP sync), the meter's SETUP settings, the transfer diagnosis, a shareable diagnosis report |
+| Module | on the Meter tab, only for an old BLE112 module with our module firmware: its state and settings (name, transmit power, speed), a backup of its flash and the install of a module firmware file through the meter's debug wires; a speed change and an install need firmware F-1.51 built with BLE_BAUD_PROBE = 1 |
 | Updates | over Bluetooth through the two-part bootloader's update mode, or through the SD card with EEVblog's bootloader; release archives checked against their published SHA-256 |
 
 The meter accepts one Bluetooth connection at a time: close the desktop companion or any other Bluetooth app for the

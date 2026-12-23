@@ -252,6 +252,11 @@ suspend fun MeterController.bootloaderFiles(tag: String): BootloaderFiles {
 /** what: "firmware", "bootloader" or "both" of the newest releases, or the picks of the user (METER view). */
 fun MeterController.runUpdate(what: String, picks: Map<Releases.Kind, InstallPick> = emptyMap()) {
     if (update.active || updateActive) return                      // one update at a time, also after a quick double tap
+    if (modulePage.busy) {
+        update.phase = UpdatePhase.ERROR
+        update.message = "a module step is running: ${modulePage.op}"
+        return
+    }
     updateCancelled = false
     updateActive = true
     update.phase = UpdatePhase.DOWNLOADING

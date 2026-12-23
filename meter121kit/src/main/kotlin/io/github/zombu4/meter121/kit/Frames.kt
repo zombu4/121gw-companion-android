@@ -10,6 +10,7 @@
 //     F7     7       bootloader version answer (F-1.03 on)  XOR of all 7 bytes = 0
 //     F9     20      extended link diagnosis (F-1.15 on)    XOR of all 20 bytes = 0
 //     FA     20      clock measurement (F-1.17 on)          XOR of all 20 bytes = 0
+//     FB 01  3       answer to key code 0xBD (F-1.51)       XOR of the 3 bytes = 0
 //     B5 5B  8+n     answer of the file transfer (2.10)     CRC-16/CCITT-FALSE
 //
 // Bytes inside a binary frame can equal a start byte, so a frame is taken only when its whole length is present and its
@@ -47,7 +48,7 @@ internal fun formatFixed(v: Double, digits: Int, plus: Boolean = false): String 
 
 enum class FrameKind(val rawValue: String) {
     STATUS("status"), KEY_ECHO("keyEcho"), CLOCK_ECHO("clockEcho"), VERSION("version"), BL_VERSION("blVersion"),
-    XDIAG("xdiag"), MCLOCK("mclock"), BFT("bft")
+    XDIAG("xdiag"), MCLOCK("mclock"), BFT("bft"), FOLLOW("follow")
 }
 
 class Frame(val kind: FrameKind, val bytes: ByteArray) {
@@ -60,6 +61,9 @@ object Frames {
     const val statusLength = 19
     const val xdiagLength = 20
     const val mclockLength = 20
+    /** FB 01 FA: the answer to key code 0xBD (firmware F-1.51 built with BLE_BAUD_PROBE = 1, ble/commands.s
+     *  ble_follow_frame). */
+    const val followLength = 3
     const val mclockNominalHz = 4_194_304          // MSI range 6, the meter's run clock (sys/msical.s)
     const val mclockBaud = 19_200                  // the meter's serial line to its Bluetooth module
     const val damagedKeep = 20                     // skipped runs kept
@@ -288,6 +292,9 @@ class Reassembler {
             }
             0xF9 -> fixed(Frames.xdiagLength, FrameKind.XDIAG) { Frames.xor(b, start, start + Frames.xdiagLength) == 0 }
             0xFA -> fixed(Frames.mclockLength, FrameKind.MCLOCK) { Frames.xor(b, start, start + Frames.mclockLength) == 0 }
+            0xFB -> fixed(Frames.followLength, FrameKind.FOLLOW) {
+                b[start + 1].u8 == 0x01 && Frames.xor(b, start, start + Frames.followLength) == 0
+            }
             0xF4 -> fixed(5, FrameKind.KEY_ECHO) {
                 val p1 = Frames.pair(b, start + 1)
                 val p2 = Frames.pair(b, start + 3)

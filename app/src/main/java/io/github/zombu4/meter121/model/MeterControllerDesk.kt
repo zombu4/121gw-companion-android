@@ -77,7 +77,7 @@ fun MeterController.cardClient(): CardClient {
     return c
 }
 
-private fun MeterController.newCard(c: CardClient): Card =
+internal fun MeterController.newCard(c: CardClient): Card =
     Card(c, careful = smallPieces, packed = packedCard, ahead = link.module == BluetoothModule.OWN,
          aheadBytes = BluetoothModule.aheadBytes(link.mtu), inflate = Zip::inflate)
 

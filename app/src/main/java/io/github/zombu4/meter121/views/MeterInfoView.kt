@@ -42,7 +42,7 @@ import java.util.Locale
 private val EVENT_TIME: DateTimeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.MEDIUM).withZone(ZoneId.systemDefault())
 
 @Composable
-fun MeterInfoView(openMeterSettings: () -> Unit, openAppSettings: () -> Unit) {
+fun MeterInfoView(openMeterSettings: () -> Unit, openAppSettings: () -> Unit, openModule: () -> Unit) {
     val meter = LocalMeter.current
     val actions = LocalActions.current
     val link = meter.link
@@ -96,6 +96,7 @@ fun MeterInfoView(openMeterSettings: () -> Unit, openAppSettings: () -> Unit) {
         FirmwareSection()
         Hairline()
         LinkRow("Meter settings", "the meter's SETUP settings (page Ld)", openMeterSettings)
+        if (moduleShown(meter)) LinkRow("Module", "our firmware of the Bluetooth module: state, settings, backup, install", openModule)
         LinkRow("App settings", "recordings, colours, time server, diagnosis", openAppSettings)
         Hairline()
         Caption("Clock")
