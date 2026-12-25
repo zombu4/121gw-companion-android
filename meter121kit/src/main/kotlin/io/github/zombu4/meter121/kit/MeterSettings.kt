@@ -64,6 +64,7 @@ object MeterSettings {
         s(0x013, "dSP", "Display level", 0, 1, listOf("1 (steadiest)", "2 (quicker)")),
         s(0x014, "item 10", "Continuity threshold (BEEP)", 0, 17),
         s(0x015, "bt", "Bluetooth frame rate", 0, 3, listOf("2 per second", "4 per second", "10 per second", "20 per second")),
+        s(0x2D8, "btOn", "Bluetooth at power-on", 0, 1, listOf("off", "on")),   // F-1.54 on (issue 51)
         s(0x016, "item 2", "Auto power-off disabled", 0, 1, listOf("no", "yes")),
         s(0x02B, "APO", "Auto power-off time", 0, 3, listOf("30 min", "1 min", "15 min", "60 min")),
         s(0x02C, "CHIrP", "Diode contact chirp (DIODE)", 0, 1, listOf("off", "on")),

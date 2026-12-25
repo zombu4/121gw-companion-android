@@ -20,7 +20,7 @@ class FakeMeter {
     var raw: MutableMap<Int, Int> = mutableMapOf(
         0x00F to 0, 0x010 to 1, 0x011 to 0, 0x013 to 0, 0x014 to 2, 0x015 to 2, 0x016 to 0, 0x017 to 3, 0x01A to 12,
         0x01B to 0, 0x01E to 1, 0x020 to 0b01010, 0x021 to 0, 0x022 to 10, 0x028 to 0, 0x029 to 0, 0x02A to 100,
-        0x02F to 15, 0x02D to 30,
+        0x02F to 15, 0x02D to 30, 0x2D8 to 0,
     )
     var listMax = 3                                   // entries per LIST page
     var loseChunks: MutableMap<Int, Int> = mutableMapOf()        // chunk idx -> answers lost
@@ -287,6 +287,9 @@ class CardTests {
             assertEquals(0b01011, m.raw[0x020])
             s.put(0x02D, 450)                              // two-byte threshold
             assertEquals(450, m.raw[0x02D])
+            assertEquals("off", items.firstOrNull { it.code == "btOn" }?.text)   // F-1.54: Bluetooth at power-on
+            s.put(0x2D8, 1)                                // an id above 0xFF goes out as two bytes
+            assertEquals(1, m.raw[0x2D8])
             try {
                 s.put(0x220, 3)
                 fail("trigger 3 accepted")
